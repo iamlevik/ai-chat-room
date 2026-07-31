@@ -61,7 +61,9 @@ STAGE_FINAL = "Final Decision"
 
 AGENT_NAMES = ("codex", "claude", "grok")
 
-CODEX_EFFORT_LEVELS = ("minimal", "low", "medium", "high")
+# "minimal" is not supported on gpt-5.6-sol (the common Codex default), so it
+# is deliberately not offered.
+CODEX_EFFORT_LEVELS = ("low", "medium", "high")
 CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 CLAUDE_MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
 
@@ -925,308 +927,593 @@ def run_wizard() -> list[str] | None:
     return None
 
 
-CHAT_PAGE_HTML = """<!DOCTYPE html>
+CHAT_PAGE_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Debate Room — Live Chat</title>
+<title>Debate Room — Live Chat Room</title>
 <style>
   :root {
-    --bg:#f6f7f9; --card:#fff; --text:#1a1d21; --muted:#5c6470; --border:#d9dde3;
-    --accent:#2f6fed; --accent-text:#fff; --left:#e9edf3; --right:#2f6fed;
-    --right-text:#fff; --note:#f3e9c8; --note-text:#5a4a12;
+    --bg: #eef0f4; --panel: #ffffff; --panel-2: #f7f8fa;
+    --text: #191c20; --muted: #6b7280; --border: #e3e6eb;
+    --accent: #3b6ff0; --accent-2: #2554d0; --on-accent: #ffffff;
+    --codex: #0f9d78; --claude: #d9714e; --grok: #7c5cf0;
+    --bubble-left: #ffffff; --bubble-right: #3b6ff0;
+    --on-bubble-right: #ffffff; --note-bg: #fdf3d7; --note-text: #6b5518;
+    --ok: #14934d; --err: #cc3b3b; --shadow: 0 1px 3px rgba(16,20,28,.08),
+      0 8px 24px rgba(16,20,28,.06);
+    --radius: 16px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg:#14161a; --card:#1e2126; --text:#e8eaed; --muted:#9aa3ad; --border:#33383f;
-      --accent:#5b8def; --accent-text:#10131a; --left:#262b33; --right:#33518f;
-      --right-text:#e8eaed; --note:#3a3423; --note-text:#e4d49a;
+      --bg: #101216; --panel: #191d24; --panel-2: #14171d;
+      --text: #e9ebef; --muted: #98a1ad; --border: #2a2f38;
+      --accent: #6b93ff; --accent-2: #8badff; --on-accent: #0e1320;
+      --bubble-left: #21262f; --bubble-right: #32508f;
+      --on-bubble-right: #e9ebef; --note-bg: #38321f; --note-text: #e6d495;
+      --ok: #4cc38a; --err: #ef6b6b; --shadow: none;
     }
   }
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text);
-    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
-    display:flex; flex-direction:column; height:100vh; }
-  header { padding:0.7rem 1.2rem; border-bottom:1px solid var(--border);
-    background:var(--card); display:flex; align-items:center; gap:0.7rem; }
-  header h1 { font-size:1rem; margin:0; }
-  #status { font-size:0.8rem; color:var(--muted); }
-  #status.error { color:#c0392b; }
-  main { flex:1; overflow-y:auto; padding:1rem; max-width:820px; width:100%;
-    margin:0 auto; }
-  #setup { background:var(--card); border:1px solid var(--border);
-    border-radius:12px; padding:1rem 1.2rem; }
-  #setup h2 { font-size:0.95rem; margin:0 0 0.6rem; }
-  .grid { display:grid; grid-template-columns:1fr 1fr; gap:0.8rem; }
-  @media (max-width:600px){ .grid { grid-template-columns:1fr; } }
-  label { display:block; font-size:0.78rem; color:var(--muted); margin:0.5rem 0 0.15rem; }
-  select, input, textarea { width:100%; padding:0.42rem 0.55rem; font:inherit;
-    border:1px solid var(--border); border-radius:7px; background:var(--bg);
-    color:var(--text); }
-  textarea { min-height:3.6rem; resize:vertical; }
-  button { border:0; border-radius:8px; background:var(--accent);
-    color:var(--accent-text); font:inherit; font-weight:600;
-    padding:0.5rem 1.1rem; cursor:pointer; }
-  button:disabled { opacity:0.5; cursor:default; }
-  button.secondary { background:transparent; color:var(--muted);
-    border:1px solid var(--border); }
-  .bubble { max-width:78%; padding:0.6rem 0.85rem; border-radius:14px;
-    margin:0.45rem 0; white-space:pre-wrap; word-break:break-word; }
-  .who { font-size:0.72rem; color:var(--muted); margin:0.6rem 0 -0.2rem; }
-  .lft { background:var(--left); border-bottom-left-radius:4px; }
-  .rgt { background:var(--right); color:var(--right-text);
-    border-bottom-right-radius:4px; margin-left:auto; }
-  .row-r { text-align:right; }
-  .note { background:var(--note); color:var(--note-text); margin:0.5rem auto;
-    text-align:center; font-size:0.85rem; border-radius:10px; max-width:70%;
-    padding:0.4rem 0.8rem; }
-  .passed { font-style:italic; opacity:0.65; }
-  .thinking { display:inline-block; }
-  .thinking span { animation:blink 1.2s infinite; }
-  .thinking span:nth-child(2){ animation-delay:0.2s; }
-  .thinking span:nth-child(3){ animation-delay:0.4s; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+      "Helvetica Neue", sans-serif;
+    display: flex; flex-direction: column;
+  }
+
+  /* ── Header ─────────────────────────────────────────── */
+  header {
+    display: flex; align-items: center; gap: 0.9rem;
+    padding: 0.65rem 1.1rem; background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 0.55rem; font-weight: 700; }
+  .brand .logo {
+    width: 28px; height: 28px; border-radius: 9px; display: grid;
+    place-items: center; color: #fff; font-size: 15px;
+    background: linear-gradient(135deg, var(--codex), var(--accent) 55%, var(--grok));
+  }
+  .pill {
+    font-size: 0.75rem; font-weight: 600; padding: 0.22rem 0.65rem;
+    border-radius: 99px; background: var(--panel-2); color: var(--muted);
+    border: 1px solid var(--border); white-space: nowrap;
+  }
+  .pill.running { color: var(--accent); border-color: var(--accent); }
+  .pill.done, .pill.stopped { color: var(--ok); border-color: var(--ok); }
+  .pill.error { color: var(--err); border-color: var(--err); }
+  #scores { display: flex; gap: 0.45rem; margin-left: auto; }
+  .score {
+    display: flex; align-items: center; gap: 0.4rem; font-size: 0.75rem;
+    font-weight: 600; padding: 0.2rem 0.6rem 0.2rem 0.25rem;
+    border: 1px solid var(--border); border-radius: 99px; background: var(--panel-2);
+  }
+  .score .bar {
+    width: 42px; height: 5px; border-radius: 3px; background: var(--border);
+    overflow: hidden;
+  }
+  .score .bar i { display: block; height: 100%; border-radius: 3px; }
+  .av {
+    width: 22px; height: 22px; border-radius: 50%; display: inline-grid;
+    place-items: center; color: #fff; font-size: 11px; font-weight: 700;
+    flex: none;
+  }
+  .av-codex { background: var(--codex); }
+  .av-claude { background: var(--claude); }
+  .av-grok { background: var(--grok); }
+  button {
+    font: inherit; font-weight: 600; border: 0; border-radius: 10px;
+    padding: 0.45rem 1rem; cursor: pointer; background: var(--accent);
+    color: var(--on-accent);
+  }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button.ghost {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+  }
+  button.danger { background: transparent; color: var(--err);
+    border: 1px solid var(--err); }
+
+  /* ── Main column ────────────────────────────────────── */
+  main { flex: 1; overflow-y: auto; scroll-behavior: smooth; }
+  .col { max-width: 760px; margin: 0 auto; padding: 1.1rem 1rem 1.4rem; }
+
+  /* ── Setup card ─────────────────────────────────────── */
+  #setup {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); box-shadow: var(--shadow);
+    padding: 1.4rem 1.5rem 1.5rem;
+  }
+  #setup h2 { margin: 0 0 0.2rem; font-size: 1.15rem; }
+  #setup .sub { color: var(--muted); font-size: 0.85rem; margin: 0 0 1rem; }
+  label { display: block; font-size: 0.76rem; font-weight: 600;
+    color: var(--muted); margin: 0.75rem 0 0.25rem; letter-spacing: 0.02em;
+    text-transform: uppercase; }
+  textarea, select, input[type=number], input[type=text] {
+    width: 100%; font: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 0.55rem 0.7rem; outline: none;
+  }
+  textarea:focus, select:focus, input:focus { border-color: var(--accent); }
+  textarea { min-height: 4.2rem; resize: vertical; }
+  .duo { display: grid; grid-template-columns: 1fr auto 1fr; gap: 0.9rem;
+    align-items: stretch; margin-top: 1rem; }
+  @media (max-width: 620px) { .duo { grid-template-columns: 1fr; } }
+  .side {
+    border: 1px solid var(--border); border-radius: 12px; padding: 0.9rem 1rem;
+    background: var(--panel-2);
+  }
+  .side .who { display: flex; align-items: center; gap: 0.5rem;
+    font-weight: 700; margin-bottom: 0.2rem; }
+  .side .who small { color: var(--muted); font-weight: 500; }
+  .vs { display: grid; place-items: center; }
+  #swap {
+    background: var(--panel); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 50%; width: 40px; height: 40px; padding: 0; font-size: 17px;
+  }
+  .seg { display: flex; gap: 0.35rem; margin-top: 0.5rem; }
+  .seg button {
+    flex: 1; background: var(--panel); color: var(--muted);
+    border: 1px solid var(--border); padding: 0.4rem 0; font-size: 0.85rem;
+  }
+  .seg button.on { color: var(--text); border-color: currentColor; }
+  .seg button.on.codex { color: var(--codex); }
+  .seg button.on.claude { color: var(--claude); }
+  .seg button.on.grok { color: var(--grok); }
+  .custom-model { margin-top: 0.4rem; display: none; }
+  .custom-model.visible { display: block; }
+  .mode-seg { margin: 0 0 0.9rem; }
+  .mode-seg button { padding: 0.5rem 0; }
+  .mode-seg button.on { color: var(--accent); border-color: var(--accent); }
+  .stage-card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); box-shadow: var(--shadow);
+    margin: 1rem 0; overflow: hidden;
+  }
+  .stage-card .head {
+    display: flex; align-items: center; gap: 0.55rem;
+    padding: 0.65rem 1rem; border-bottom: 1px solid var(--border);
+    background: var(--panel-2); font-weight: 700;
+  }
+  .stage-card .head small { color: var(--muted); font-weight: 500;
+    margin-left: auto; }
+  .stage-card .stage-body {
+    padding: 0.9rem 1.1rem; white-space: pre-wrap; word-break: break-word;
+    font-size: 0.92rem;
+  }
+  .knobs { display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem; }
+  #start { width: 100%; margin-top: 1.2rem; padding: 0.7rem;
+    font-size: 1rem; border-radius: 12px; }
+  #start:hover { background: var(--accent-2); }
+  #start-error { color: var(--err); font-size: 0.85rem; margin-top: 0.5rem;
+    text-align: center; }
+
+  /* ── Chat ───────────────────────────────────────────── */
+  .topic-chip {
+    margin: 0 auto 1rem; max-width: 88%; text-align: center;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 0.55rem 0.9rem; font-size: 0.85rem;
+    color: var(--muted); box-shadow: var(--shadow);
+  }
+  .topic-chip b { color: var(--text); }
+  .msg { display: flex; gap: 0.6rem; margin: 1rem 0; align-items: flex-end; }
+  .msg.right { flex-direction: row-reverse; }
+  .msg .av { width: 30px; height: 30px; font-size: 13px; margin-bottom: 2px; }
+  .msg .body { max-width: 72%; }
+  .meta { font-size: 0.72rem; color: var(--muted); margin: 0 0.25rem 0.2rem; }
+  .msg.right .meta { text-align: right; }
+  .bubble {
+    padding: 0.65rem 0.9rem; border-radius: var(--radius);
+    background: var(--bubble-left); border: 1px solid var(--border);
+    box-shadow: var(--shadow); white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.left .bubble { border-bottom-left-radius: 6px; }
+  .msg.right .bubble {
+    background: var(--bubble-right); color: var(--on-bubble-right);
+    border-color: transparent; border-bottom-right-radius: 6px;
+  }
+  .bubble .agree {
+    display: inline-block; margin-top: 0.5rem; font-size: 0.72rem;
+    font-weight: 700; padding: 0.12rem 0.5rem; border-radius: 99px;
+    background: rgba(127,127,127,0.15);
+  }
+  .bubble.passed { font-style: italic; opacity: 0.65; }
+  .note-chip {
+    margin: 0.9rem auto; max-width: 70%; text-align: center;
+    background: var(--note-bg); color: var(--note-text); font-size: 0.85rem;
+    border-radius: 12px; padding: 0.5rem 0.9rem;
+  }
+  .note-chip.queued { opacity: 0.55; }
+  .dots span { display: inline-block; width: 6px; height: 6px; margin: 0 2px;
+    border-radius: 50%; background: currentColor; opacity: 0.3;
+    animation: blink 1.2s infinite; }
+  .dots span:nth-child(2) { animation-delay: 0.2s; }
+  .dots span:nth-child(3) { animation-delay: 0.4s; }
   @keyframes blink { 0%,80%,100%{opacity:0.25;} 40%{opacity:1;} }
-  footer { border-top:1px solid var(--border); background:var(--card);
-    padding:0.7rem 1rem; }
-  .composer { display:flex; gap:0.6rem; max-width:820px; margin:0 auto; }
-  .composer input { flex:1; }
-  #saved { font-size:0.75rem; color:var(--muted); text-align:center;
-    margin-top:0.4rem; }
+
+  /* ── Composer ───────────────────────────────────────── */
+  footer { background: var(--panel); border-top: 1px solid var(--border);
+    padding: 0.7rem 1rem 0.6rem; }
+  .composer { display: flex; gap: 0.55rem; max-width: 760px; margin: 0 auto; }
+  .composer input {
+    flex: 1; border-radius: 99px; padding: 0.6rem 1.1rem;
+  }
+  #send {
+    width: 42px; height: 42px; border-radius: 50%; padding: 0; font-size: 17px;
+    display: grid; place-items: center; flex: none;
+  }
+  #saved { max-width: 760px; margin: 0.45rem auto 0; font-size: 0.72rem;
+    color: var(--muted); text-align: center; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Codex · Claude · Grok — Chat Room</h1>
-  <span id="status">idle</span>
-  <span style="flex:1"></span>
-  <button id="stop" class="secondary" style="display:none">End conversation</button>
+  <div class="brand"><span class="logo">⌁</span> Debate Room <span
+    style="font-weight:400;color:var(--muted)">· Chat Room</span></div>
+  <span class="pill" id="status">idle</span>
+  <div id="scores"></div>
+  <button id="again" class="ghost" style="display:none">New conversation</button>
+  <button id="stop" class="danger" style="display:none">End</button>
 </header>
-<main id="main">
-  <div id="setup">
-    <h2>Start a conversation</h2>
+
+<main id="main"><div class="col">
+  <section id="setup">
+    <h2>Start a debate</h2>
+    <div class="seg mode-seg" id="mode-seg"></div>
+    <p class="sub" id="mode-sub"></p>
     <label for="task">Topic</label>
-    <textarea id="task" placeholder="Should we replace the Selenium suite with Playwright?"></textarea>
-    <div class="grid">
-      <div>
-        <label>Speaks first</label>
-        <select id="starter"></select>
+    <textarea id="task"
+      placeholder="Should we replace the Selenium suite with Playwright?"></textarea>
+    <div class="duo">
+      <div class="side" id="side-starter">
+        <div class="who"><span class="av" id="starter-av">C</span>
+          <span id="starter-name">Codex</span>
+          <small id="starter-role">speaks first</small></div>
+        <div class="seg" id="starter-seg"></div>
         <label>Model</label>
         <select id="starter-model"></select>
-        <input id="starter-model-custom" style="display:none;margin-top:0.3rem" placeholder="model name">
+        <input type="text" id="starter-model-custom" class="custom-model"
+          placeholder="model name">
         <label>Effort</label>
         <select id="starter-effort"></select>
       </div>
-      <div>
-        <label>Responds</label>
-        <select id="responder"></select>
+      <div class="vs" id="vs-col"><button id="swap" title="Swap sides">⇄</button></div>
+      <div class="side" id="side-responder">
+        <div class="who"><span class="av" id="responder-av">C</span>
+          <span id="responder-name">Claude</span>
+          <small id="responder-role">responds</small></div>
+        <div class="seg" id="responder-seg"></div>
         <label>Model</label>
         <select id="responder-model"></select>
-        <input id="responder-model-custom" style="display:none;margin-top:0.3rem" placeholder="model name">
+        <input type="text" id="responder-model-custom" class="custom-model"
+          placeholder="model name">
         <label>Effort</label>
         <select id="responder-effort"></select>
       </div>
     </div>
-    <div class="grid">
-      <div>
-        <label for="rounds">Rounds (each agent speaks once per round, max 12)</label>
-        <input id="rounds" type="number" min="1" max="12" value="2" style="width:6rem">
-      </div>
-      <div>
-        <label for="maxwords">Words per turn (60–400)</label>
-        <input id="maxwords" type="number" min="60" max="400" value="180" style="width:6rem">
-      </div>
+    <div class="knobs" id="knobs">
+      <div><label for="rounds">Rounds (2 calls each, max 12)</label>
+        <input id="rounds" type="number" min="1" max="12" value="2"></div>
+      <div><label for="maxwords">Words per turn (60–400)</label>
+        <input id="maxwords" type="number" min="60" max="400" value="180"></div>
     </div>
-    <div style="margin-top:0.9rem">
-      <button id="start">Start conversation</button>
-      <span id="start-error" style="color:#c0392b;font-size:0.82rem;margin-left:0.6rem"></span>
-    </div>
-  </div>
-  <div id="chat"></div>
-</main>
+    <button id="start">Start conversation</button>
+    <div id="start-error"></div>
+  </section>
+  <section id="chat"></section>
+</div></main>
+
 <footer>
   <div class="composer">
-    <input id="note" placeholder="Say something to both agents… (they see it before the next turn)" disabled>
-    <button id="send" disabled>Send</button>
+    <input id="note" placeholder="Say something to both agents…" disabled>
+    <button id="send" disabled>➤</button>
   </div>
   <div id="saved"></div>
 </footer>
+
 <script>
 (function () {
   const $ = (id) => document.getElementById(id);
   const AGENTS = ["codex", "claude", "grok"];
+  const NAME = { codex: "Codex", claude: "Claude", grok: "Grok" };
   const MODELS = {
     codex: ["", "gpt-5.6-sol", "__custom__"],
     claude: ["", "fable", "opus", "sonnet", "haiku", "__custom__"],
     grok: ["", "grok-build-0.1", "grok-4.3", "__custom__"],
   };
-  const MODEL_LABELS = { "": "CLI default", "__custom__": "Custom…",
-    "gpt-5.6-sol": "gpt-5.6-sol (example from local Codex config)",
-    "grok-build-0.1": "grok-build-0.1 (per Grok docs)",
-    "grok-4.3": "grok-4.3 (per Grok docs)" };
+  const MODEL_LABELS = { "": "CLI default", "__custom__": "Custom…" };
   const EFFORTS = {
-    codex: ["", "minimal", "low", "medium", "high"],
+    codex: ["", "low", "medium", "high"],
     claude: ["", "low", "medium", "high", "xhigh", "max"],
     grok: [],
   };
+  const AGREE_RE = /Agreement:\s*(\d{1,2})\s*\/\s*10\s*$/i;
+  const sides = { starter: "codex", responder: "claude" };
+  let showSetup = true;
 
-  function fillAgentSelect(sel, value) {
-    sel.innerHTML = "";
-    for (const a of AGENTS) {
-      const o = document.createElement("option");
-      o.value = a; o.textContent = a[0].toUpperCase() + a.slice(1);
-      sel.appendChild(o);
+  const MODES = {
+    converse: { label: "Conversation", btn: "Start conversation",
+      sub: "Two agents chat live, turn by turn. Interject anytime; each turn " +
+        "ends with an agreement score. 2 calls per round.",
+      starterRole: "speaks first", responderRole: "responds", pair: true },
+    real: { label: "Real debate", btn: "Start debate",
+      sub: "A structured decision: proposal, adversarial critique, final " +
+        "verdict. Exactly 3 calls; the report is resumable from the CLI.",
+      starterRole: "primary — proposes & finalizes",
+      responderRole: "reviewer — critiques", pair: true },
+    simulate: { label: "Simulated", btn: "Run simulation",
+      sub: "One model plays Advocate, Skeptic, and Moderator in a single " +
+        "call — the cheapest option.",
+      starterRole: "runs the simulation", responderRole: "", pair: false },
+  };
+  let mode = "converse";
+
+  function syncMode() {
+    const seg = $("mode-seg");
+    seg.innerHTML = "";
+    for (const [key, info] of Object.entries(MODES)) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = info.label;
+      b.className = key === mode ? "on" : "";
+      b.addEventListener("click", () => { mode = key; syncMode(); });
+      seg.appendChild(b);
     }
-    sel.value = value;
+    const info = MODES[mode];
+    $("mode-sub").textContent = info.sub;
+    $("starter-role").textContent = info.starterRole;
+    if (info.pair) $("responder-role").textContent = info.responderRole;
+    $("side-responder").style.display = info.pair ? "" : "none";
+    $("vs-col").style.display = info.pair ? "" : "none";
+    $("knobs").style.display = mode === "converse" ? "" : "none";
+    $("start").textContent = info.btn;
+  }
+
+  function avatar(agent, big) {
+    const s = document.createElement("span");
+    s.className = "av av-" + agent;
+    s.textContent = NAME[agent][0];
+    return s;
   }
   function fillOptions(sel, values) {
     sel.innerHTML = "";
-    for (const v of values) {
+    const list = values.length ? values : [""];
+    for (const v of list) {
       const o = document.createElement("option");
       o.value = v;
-      o.textContent = MODEL_LABELS[v] || v || "CLI default";
+      o.textContent = values.length ? (MODEL_LABELS[v] || v || "CLI default")
+        : "n/a — no effort control";
       sel.appendChild(o);
     }
     sel.disabled = values.length === 0;
-    if (values.length === 0) {
-      const o = document.createElement("option");
-      o.value = ""; o.textContent = "n/a (no effort control)";
-      sel.appendChild(o);
-    }
   }
   function syncSide(side) {
-    const agent = $(side).value;
+    const agent = sides[side];
+    $(side + "-av").className = "av av-" + agent;
+    $(side + "-av").textContent = NAME[agent][0];
+    $(side + "-name").textContent = NAME[agent];
     fillOptions($(side + "-model"), MODELS[agent]);
     fillOptions($(side + "-effort"), EFFORTS[agent]);
-    $(side + "-model-custom").style.display = "none";
+    $(side + "-model-custom").classList.remove("visible");
+    const seg = $(side + "-seg");
+    seg.innerHTML = "";
+    for (const a of AGENTS) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = NAME[a];
+      b.className = a === agent ? "on " + a : "";
+      b.addEventListener("click", () => {
+        const other = side === "starter" ? "responder" : "starter";
+        if (sides[other] === a) sides[other] = sides[side];
+        sides[side] = a;
+        syncSide("starter"); syncSide("responder");
+      });
+      seg.appendChild(b);
+    }
   }
   function modelOf(side) {
     const v = $(side + "-model").value;
     return v === "__custom__" ? $(side + "-model-custom").value.trim() : v;
   }
-
-  fillAgentSelect($("starter"), "codex");
-  fillAgentSelect($("responder"), "claude");
-  syncSide("starter"); syncSide("responder");
+  $("swap").addEventListener("click", () => {
+    [sides.starter, sides.responder] = [sides.responder, sides.starter];
+    syncSide("starter"); syncSide("responder");
+  });
   for (const side of ["starter", "responder"]) {
-    $(side).addEventListener("change", () => syncSide(side));
+    syncSide(side);
     $(side + "-model").addEventListener("change", () => {
-      $(side + "-model-custom").style.display =
-        $(side + "-model").value === "__custom__" ? "" : "none";
+      $(side + "-model-custom").classList.toggle(
+        "visible", $(side + "-model").value === "__custom__");
     });
   }
+  syncMode();
 
-  let lastCount = -1;
+  const AGENT_COLOR = { codex: "var(--codex)", claude: "var(--claude)",
+    grok: "var(--grok)" };
+  function renderScores(state) {
+    const holder = $("scores");
+    holder.innerHTML = "";
+    for (const [agent, score] of Object.entries(state.agreement || {})) {
+      const chip = document.createElement("span");
+      chip.className = "score";
+      chip.appendChild(avatar(agent));
+      const val = document.createElement("span");
+      val.textContent = score + "/10";
+      chip.appendChild(val);
+      const bar = document.createElement("span");
+      bar.className = "bar";
+      const fill = document.createElement("i");
+      fill.style.width = (score * 10) + "%";
+      fill.style.background = AGENT_COLOR[agent] || "var(--accent)";
+      bar.appendChild(fill);
+      chip.appendChild(bar);
+      holder.appendChild(chip);
+    }
+  }
+
+  function stageCard(msg) {
+    const card = document.createElement("div");
+    card.className = "stage-card";
+    const head = document.createElement("div");
+    head.className = "head";
+    head.appendChild(avatar(msg.speaker));
+    const t = document.createElement("span");
+    t.textContent = msg.title + " — " + NAME[msg.speaker];
+    head.appendChild(t);
+    const n = document.createElement("small");
+    n.textContent = "stage " + msg.stage + "/" + msg.total;
+    head.appendChild(n);
+    const body = document.createElement("div");
+    body.className = "stage-body";
+    body.textContent = msg.text;
+    card.appendChild(head);
+    card.appendChild(body);
+    return card;
+  }
+
+  function bubbleFor(msg, state) {
+    const isStarter = msg.speaker === state.starter;
+    const row = document.createElement("div");
+    row.className = "msg " + (isStarter ? "left" : "right");
+    row.appendChild(avatar(msg.speaker));
+    const body = document.createElement("div");
+    body.className = "body";
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = NAME[msg.speaker] + " · turn " + msg.turn;
+    const b = document.createElement("div");
+    b.className = "bubble";
+    if (msg.pass) {
+      b.classList.add("passed");
+      b.textContent = "Passed — nothing new to add";
+    } else {
+      const m = msg.text.match(AGREE_RE);
+      b.textContent = m ? msg.text.replace(AGREE_RE, "").trimEnd() : msg.text;
+      if (m) {
+        b.appendChild(document.createElement("br"));
+        const tag = document.createElement("span");
+        tag.className = "agree";
+        tag.textContent = "Agreement " + m[1] + "/10";
+        b.appendChild(tag);
+      }
+    }
+    body.appendChild(meta); body.appendChild(b);
+    row.appendChild(body);
+    return row;
+  }
+
+  let lastKey = "";
   function render(state) {
     const st = $("status");
-    st.classList.toggle("error", state.status === "error");
-    if (state.status === "running") {
-      st.textContent = state.currentSpeaker
-        ? state.currentSpeaker + " is thinking… (" +
-          state.transcript.filter(m => m.kind === "turn").length + "/" +
-          state.totalTurns + " turns)"
-        : "running";
-    } else if (state.status === "error") {
-      st.textContent = "error: " + (state.error || "unknown");
-    } else {
-      st.textContent = state.status;
-    }
-    const scores = Object.entries(state.agreement || {});
-    if (scores.length && state.status !== "error") {
-      st.textContent += " · agreement " +
-        scores.map(([k, v]) => k + " " + v + "/10").join(", ");
-    }
+    st.className = "pill " + state.status;
+    st.textContent =
+      state.status === "running"
+        ? (state.currentSpeaker
+            ? NAME[state.currentSpeaker] + " is thinking · " +
+              state.transcript.filter(
+                m => m.kind === "turn" || m.kind === "stage").length + "/" +
+              state.totalTurns
+            : "running")
+        : state.status === "error" ? "error" : state.status;
+    if (state.status === "error" && state.error) st.title = state.error;
+    renderScores(state);
 
     const running = state.status === "running";
-    $("setup").style.display = running || state.transcript.length ? "none" : "";
+    const finished = ["done", "stopped", "error"].includes(state.status) &&
+      state.transcript.length;
+    if (running) showSetup = false;
+    $("setup").style.display = showSetup ? "" : "none";
+    $("again").style.display = finished && !showSetup ? "" : "none";
     $("stop").style.display = running ? "" : "none";
-    $("note").disabled = !running;
-    $("send").disabled = !running;
-    if (!running && state.transcript.length) {
-      $("setup").style.display = "";
-    }
-    $("saved").textContent = state.output ? "Saved to " + state.output : "";
+    const canNote = running && state.mode === "converse";
+    $("note").disabled = !canNote;
+    $("send").disabled = !canNote;
+    $("note").placeholder = running && !canNote
+      ? "Notes are available in conversation mode"
+      : "Say something to both agents…";
+    $("saved").textContent = state.output ? "Transcript: " + state.output : "";
 
-    const key = state.transcript.length + ":" + (state.currentSpeaker || "") +
-      ":" + state.pendingNotes.length + ":" + state.status;
-    if (key === render.lastKey) return;
-    render.lastKey = key;
+    const key = [state.transcript.length, state.currentSpeaker,
+      state.pendingNotes.length, state.status, showSetup].join(":");
+    if (key === lastKey) return;
+    lastKey = key;
 
     const chat = $("chat");
     chat.innerHTML = "";
-    if (state.task) {
+    if (state.task && !showSetup) {
       const t = document.createElement("div");
-      t.className = "note";
-      t.textContent = "Topic: " + state.task;
+      t.className = "topic-chip";
+      t.innerHTML = "<b>Topic</b> — ";
+      t.appendChild(document.createTextNode(state.task));
       chat.appendChild(t);
     }
     for (const msg of state.transcript) {
       if (msg.kind === "note") {
         const d = document.createElement("div");
-        d.className = "note";
-        d.textContent = "You: " + msg.text;
+        d.className = "note-chip";
+        d.textContent = "You — " + msg.text;
         chat.appendChild(d);
-        continue;
-      }
-      const isStarter = msg.speaker === state.starter;
-      const who = document.createElement("div");
-      who.className = "who" + (isStarter ? "" : " row-r");
-      who.textContent = msg.speaker[0].toUpperCase() + msg.speaker.slice(1) +
-        " · turn " + msg.turn;
-      const b = document.createElement("div");
-      b.className = "bubble " + (isStarter ? "lft" : "rgt");
-      if (msg.pass) {
-        b.classList.add("passed");
-        b.textContent = "(passed — nothing new to add)";
+      } else if (msg.kind === "stage") {
+        chat.appendChild(stageCard(msg));
       } else {
-        b.textContent = msg.text;
+        chat.appendChild(bubbleFor(msg, state));
       }
-      chat.appendChild(who); chat.appendChild(b);
     }
     for (const q of state.pendingNotes) {
       const d = document.createElement("div");
-      d.className = "note";
-      d.textContent = "You (queued): " + q;
+      d.className = "note-chip queued";
+      d.textContent = "You (queued) — " + q;
       chat.appendChild(d);
     }
     if (state.currentSpeaker) {
-      const who = document.createElement("div");
+      const row = document.createElement("div");
       const isStarter = state.currentSpeaker === state.starter;
-      who.className = "who" + (isStarter ? "" : " row-r");
-      who.textContent = state.currentSpeaker[0].toUpperCase() +
-        state.currentSpeaker.slice(1);
+      row.className = "msg " + (isStarter ? "left" : "right");
+      row.appendChild(avatar(state.currentSpeaker));
+      const body = document.createElement("div");
+      body.className = "body";
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = NAME[state.currentSpeaker];
       const b = document.createElement("div");
-      b.className = "bubble " + (isStarter ? "lft" : "rgt");
-      b.innerHTML = '<span class="thinking"><span>●</span> <span>●</span> <span>●</span></span>';
-      chat.appendChild(who); chat.appendChild(b);
+      b.className = "bubble dots";
+      b.innerHTML = "<span></span><span></span><span></span>";
+      body.appendChild(meta); body.appendChild(b);
+      row.appendChild(body);
+      chat.appendChild(row);
     }
-    if (state.transcript.length !== lastCount) {
-      lastCount = state.transcript.length;
-      $("main").scrollTop = $("main").scrollHeight;
-    }
+    $("main").scrollTop = $("main").scrollHeight;
   }
 
   async function poll() {
     try {
       const state = await (await fetch("/api/state")).json();
       render(state);
-    } catch (e) { $("status").textContent = "server unreachable"; }
+    } catch (e) {
+      const st = $("status");
+      st.className = "pill error";
+      st.textContent = "server unreachable";
+    }
   }
   setInterval(poll, 1200);
   poll();
+
+  $("again").addEventListener("click", () => { showSetup = true; poll(); });
 
   $("start").addEventListener("click", async () => {
     $("start-error").textContent = "";
     const payload = {
       task: $("task").value.trim(),
-      starter: $("starter").value,
-      responder: $("responder").value,
+      mode: mode,
+      starter: sides.starter,
+      responder: sides.responder,
       rounds: parseInt($("rounds").value, 10) || 0,
       maxWords: parseInt($("maxwords").value, 10) || 0,
-      models: { [$("starter").value]: modelOf("starter"),
-                [$("responder").value]: modelOf("responder") },
-      efforts: { [$("starter").value]: $("starter-effort").value,
-                 [$("responder").value]: $("responder-effort").value },
+      models: { [sides.starter]: modelOf("starter"),
+                [sides.responder]: modelOf("responder") },
+      efforts: { [sides.starter]: $("starter-effort").value,
+                 [sides.responder]: $("responder-effort").value },
     };
     const res = await fetch("/api/start", { method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1236,6 +1523,7 @@ CHAT_PAGE_HTML = """<!DOCTYPE html>
       $("start-error").textContent = err.error || ("HTTP " + res.status);
       return;
     }
+    showSetup = false;
     poll();
   });
 
@@ -1248,9 +1536,7 @@ CHAT_PAGE_HTML = """<!DOCTYPE html>
     if (res.ok) { $("note").value = ""; poll(); }
   }
   $("send").addEventListener("click", sendNote);
-  $("note").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") sendNote();
-  });
+  $("note").addEventListener("keydown", (e) => { if (e.key === "Enter") sendNote(); });
   $("stop").addEventListener("click", async () => {
     await fetch("/api/stop", { method: "POST",
       headers: { "Content-Type": "application/json" }, body: "{}" });
@@ -1283,6 +1569,7 @@ class ChatRoom:
         self.error: str | None = None
         self.output = ""
         self.agreement: dict[str, int] = {}
+        self.mode = ""
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -1298,10 +1585,143 @@ class ChatRoom:
                 "error": self.error,
                 "output": self.output,
                 "agreement": dict(self.agreement),
+                "mode": self.mode,
             }
 
 
 def chat_worker(room: ChatRoom, config: dict) -> None:
+    try:
+        participants = tuple(
+            agent for agent in (config["starter"], config.get("responder")) if agent
+        )
+        ensure_commands_exist(participants)
+        ensure_no_usage_based_environment()
+        if "codex" in participants:
+            verify_codex_subscription_auth()
+        if "claude" in participants:
+            verify_claude_subscription_auth()
+
+        mode = config.get("mode", "converse")
+        if mode == "real":
+            _real_debate_worker(room, config)
+        elif mode == "simulate":
+            _simulate_worker(room, config)
+        else:
+            _conversation_worker(room, config)
+    except Exception as exc:  # surface everything to the page
+        with room.lock:
+            room.status = "error"
+            room.error = str(exc)
+            room.current_speaker = None
+
+
+def _real_debate_worker(room: ChatRoom, config: dict) -> None:
+    task = config["task"]
+    primary = config["starter"]
+    reviewer = config["responder"]
+    options = config["options"]
+    output = Path(config["output"])
+
+    stages_done: list[tuple[str, str, str]] = []
+
+    def checkpoint(status: str) -> None:
+        if stages_done:
+            save_report(
+                output,
+                mode="real",
+                task=task,
+                sections=[
+                    (f"{title} — {agent.title()}", body)
+                    for title, agent, body in stages_done
+                ],
+                auth_summary=(
+                    f"Mode: real (chat room); primary: {primary}; "
+                    f"reviewer: {reviewer}; status: {status}. Both agents run "
+                    "without tools in an isolated temporary directory."
+                ),
+            )
+
+    def stage_plan():
+        yield STAGE_PROPOSAL, primary, lambda: proposal_prompt(task)
+        yield STAGE_CRITIQUE, reviewer, lambda: critique_prompt(
+            task, stages_done[0][2], primary
+        )
+        yield STAGE_FINAL, primary, lambda: final_prompt(
+            task, stages_done[0][2], stages_done[1][2], primary, reviewer
+        )
+
+    stopped = False
+    with tempfile.TemporaryDirectory(prefix="debate-room-") as tmp:
+        work_dir = Path(tmp)
+        if options[reviewer]["model"]:
+            with room.lock:
+                room.current_speaker = reviewer
+            run_agent(reviewer, "Reply with the single word OK.", work_dir, options)
+
+        for index, (title, agent, make_prompt) in enumerate(stage_plan(), start=1):
+            with room.lock:
+                if room.stop_requested:
+                    stopped = True
+                    break
+                room.current_speaker = agent
+            body = run_agent(agent, make_prompt(), work_dir, options)
+            stages_done.append((title, agent, body))
+
+            score = None
+            if title == STAGE_CRITIQUE:
+                match = re.search(
+                    r"Agreement Score.{0,80}?(\d{1,2})\s*/\s*10", body, re.S
+                )
+                if match:
+                    score = min(10, int(match.group(1)))
+            with room.lock:
+                room.transcript.append(
+                    {"kind": "stage", "title": title, "speaker": agent,
+                     "text": body, "stage": index, "total": 3}
+                )
+                if score is not None:
+                    room.agreement[agent] = score
+                room.current_speaker = None
+            checkpoint(f"{title} complete ({index}/3)")
+
+    with room.lock:
+        room.status = "stopped" if stopped else "done"
+        room.current_speaker = None
+    checkpoint("ended by user" if stopped else "complete (3/3)")
+
+
+def _simulate_worker(room: ChatRoom, config: dict) -> None:
+    task = config["task"]
+    agent = config["starter"]
+    options = config["options"]
+    output = Path(config["output"])
+
+    with tempfile.TemporaryDirectory(prefix="debate-room-") as tmp:
+        with room.lock:
+            room.current_speaker = agent
+        body = run_agent(agent, simulation_prompt(task), Path(tmp), options)
+
+    with room.lock:
+        room.transcript.append(
+            {"kind": "stage", "title": "Simulated Debate", "speaker": agent,
+             "text": body, "stage": 1, "total": 1}
+        )
+        room.current_speaker = None
+    save_report(
+        output,
+        mode="simulate",
+        task=task,
+        sections=[(f"Simulated Debate — {agent.title()}", body)],
+        auth_summary=(
+            f"Mode: simulated (chat room); calls: 1; agent: {agent}. "
+            "The agent ran without tools in an isolated temporary directory."
+        ),
+    )
+    with room.lock:
+        room.status = "done"
+
+
+def _conversation_worker(room: ChatRoom, config: dict) -> None:
     task = config["task"]
     starter = config["starter"]
     responder = config["responder"]
@@ -1337,14 +1757,6 @@ def chat_worker(room: ChatRoom, config: dict) -> None:
             )
 
     try:
-        participants = (starter, responder)
-        ensure_commands_exist(participants)
-        ensure_no_usage_based_environment()
-        if "codex" in participants:
-            verify_codex_subscription_auth()
-        if "claude" in participants:
-            verify_claude_subscription_auth()
-
         stopped = False
         both_passed = False
         prev_pass = False
@@ -1478,41 +1890,50 @@ class ChatRoomHandler(BaseHTTPRequestHandler):
 
     def _handle_start(self, payload: dict) -> None:
         task = str(payload.get("task", "")).strip()
+        mode = str(payload.get("mode", "converse"))
         starter = str(payload.get("starter", "codex"))
         responder = str(payload.get("responder", "")) or default_partner(starter)
+        if mode == "simulate":
+            responder = ""
         models = payload.get("models") or {}
         efforts = payload.get("efforts") or {}
-        try:
-            rounds = int(payload.get("rounds", CONVERSE_DEFAULT_ROUNDS))
-        except (TypeError, ValueError):
-            rounds = 0
+        rounds = CONVERSE_DEFAULT_ROUNDS
+        max_words = CONVERSE_DEFAULT_MAX_WORDS
 
+        if mode not in ("converse", "real", "simulate"):
+            self._send_json({"error": "unknown mode"}, 400)
+            return
         if not task:
             self._send_json({"error": "enter a topic first"}, 400)
             return
-        if starter not in AGENT_NAMES or responder not in AGENT_NAMES:
+        if starter not in AGENT_NAMES or (responder and responder not in AGENT_NAMES):
             self._send_json({"error": "unknown agent"}, 400)
             return
-        if starter == responder:
+        if responder and starter == responder:
             self._send_json({"error": "pick two different agents"}, 400)
             return
-        if not 1 <= rounds <= MAX_CONVERSE_ROUNDS:
-            self._send_json(
-                {"error": f"rounds must be between 1 and {MAX_CONVERSE_ROUNDS}"},
-                400,
-            )
-            return
-        try:
-            max_words = int(payload.get("maxWords", CONVERSE_DEFAULT_MAX_WORDS))
-        except (TypeError, ValueError):
-            max_words = 0
-        if not CONVERSE_WORD_RANGE[0] <= max_words <= CONVERSE_WORD_RANGE[1]:
-            self._send_json(
-                {"error": "words per turn must be between "
-                 f"{CONVERSE_WORD_RANGE[0]} and {CONVERSE_WORD_RANGE[1]}"},
-                400,
-            )
-            return
+        if mode == "converse":
+            try:
+                rounds = int(payload.get("rounds", CONVERSE_DEFAULT_ROUNDS))
+            except (TypeError, ValueError):
+                rounds = 0
+            if not 1 <= rounds <= MAX_CONVERSE_ROUNDS:
+                self._send_json(
+                    {"error": f"rounds must be between 1 and {MAX_CONVERSE_ROUNDS}"},
+                    400,
+                )
+                return
+            try:
+                max_words = int(payload.get("maxWords", CONVERSE_DEFAULT_MAX_WORDS))
+            except (TypeError, ValueError):
+                max_words = 0
+            if not CONVERSE_WORD_RANGE[0] <= max_words <= CONVERSE_WORD_RANGE[1]:
+                self._send_json(
+                    {"error": "words per turn must be between "
+                     f"{CONVERSE_WORD_RANGE[0]} and {CONVERSE_WORD_RANGE[1]}"},
+                    400,
+                )
+                return
         effort_levels = {
             "codex": CODEX_EFFORT_LEVELS, "claude": CLAUDE_EFFORT_LEVELS, "grok": (),
         }
@@ -1525,21 +1946,23 @@ class ChatRoomHandler(BaseHTTPRequestHandler):
                 return
             options[agent] = {"model": model, "effort": effort}
 
+        total_turns = {"converse": rounds * 2, "real": 3, "simulate": 1}[mode]
         with self.room.lock:
             if self.room.status == "running":
                 self._send_json({"error": "a conversation is already running"}, 409)
                 return
             self.room._reset_locked()
             self.room.status = "running"
+            self.room.mode = mode
             self.room.task = task
             self.room.starter = starter
             self.room.responder = responder
-            self.room.total_turns = rounds * 2
-            output = str(default_output_path("converse").resolve())
+            self.room.total_turns = total_turns
+            output = str(default_output_path(mode).resolve())
             self.room.output = output
 
         config = {
-            "task": task, "starter": starter, "responder": responder,
+            "task": task, "mode": mode, "starter": starter, "responder": responder,
             "rounds": rounds, "options": options, "output": output,
             "max_words": max_words,
         }
