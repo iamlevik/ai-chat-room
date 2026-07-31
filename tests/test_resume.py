@@ -192,6 +192,83 @@ rc = dr.main()
 check("stage-3-only resume skips probe",
       rc == 0 and probe_calls == [("codex", "stage")], f"rc={rc}, {probe_calls}")
 
+
+# 6. Extended real debates: tribunal and rebuttal.
+def spice_fake(record):
+    def fake(agent, prompt, work_dir, options):
+        record.append((agent, prompt))
+        if "critical reviewer" in prompt and "rebutted" not in prompt:
+            return "## Verdict\nOK\n## Agreement Score\n5/10 x"
+        return "body"
+    return fake
+
+seq = []
+dr.run_agent = spice_fake(seq)
+out6 = tmp / "tribunal.md"
+sys.argv = ["debate_room.py", "real", "--second-reviewer", "grok",
+            "--output", str(out6), "Task"]
+rc = dr.main()
+check("tribunal exits 0", rc == 0, f"rc={rc}")
+check("tribunal call order",
+      [a for a, _ in seq] == ["codex", "claude", "grok", "codex"],
+      str([a for a, _ in seq]))
+t6 = out6.read_text()
+check("tribunal sections written",
+      "Second Critical Review — Grok" in t6 and "Final Decision — Codex" in t6)
+check("final prompt reconciles second review",
+      "SECOND INDEPENDENT REVIEW" in seq[3][1])
+
+seq.clear()
+out6b = tmp / "rebuttal.md"
+sys.argv = ["debate_room.py", "real", "--rebuttal", "--output", str(out6b), "Task"]
+rc = dr.main()
+check("rebuttal exits 0", rc == 0, f"rc={rc}")
+check("rebuttal call order",
+      [a for a, _ in seq] == ["codex", "claude", "codex", "claude", "codex"],
+      str([a for a, _ in seq]))
+t6b = out6b.read_text()
+check("rebuttal sections written",
+      "Rebuttal — Codex" in t6b and "Updated Critical Review — Claude" in t6b)
+
+sys.argv = ["debate_room.py", "real", "--rebuttal", "--second-reviewer", "grok",
+            "--output", str(tmp / "x.md"), "Task"]
+check("tribunal+rebuttal rejected", dr.main() == 2)
+sys.argv = ["debate_room.py", "real", "--rebuttal", "--resume-from", str(out6b)]
+check("extended flags with resume rejected", dr.main() == 2)
+sys.argv = ["debate_room.py", "real", "--resume-from", str(out6b)]
+check("extended report not resumable", dr.main() == 2)
+
+seq.clear()
+out6c = tmp / "tribunal-samevendor.md"
+sys.argv = ["debate_room.py", "real", "--second-reviewer", "claude",
+            "--judge-persona", "stern evidence-first judge",
+            "--output", str(out6c), "Task"]
+rc = dr.main()
+check("same-vendor tribunal judge allowed", rc == 0, f"rc={rc}")
+check("judge persona reaches only the second critique",
+      "stern evidence-first judge" in seq[2][1]
+      and "stern evidence-first" not in seq[1][1])
+sys.argv = ["debate_room.py", "real", "--second-reviewer", "codex",
+            "--output", str(tmp / "z.md"), "Task"]
+check("primary as tribunal judge rejected", dr.main() == 2)
+
+# 7. Simulate: cast preset and second opinion.
+seq.clear()
+out7s = tmp / "sim-spice.md"
+sys.argv = ["debate_room.py", "simulate", "--cast", "product", "--second-opinion",
+            "--output", str(out7s), "Task"]
+rc = dr.main()
+check("simulate spice exits 0", rc == 0, f"rc={rc}")
+check("simulate runs codex then claude",
+      [a for a, _ in seq] == ["codex", "claude"], str([a for a, _ in seq]))
+check("cast roles reach the prompt",
+      "Product Manager" in seq[0][1] and "CFO" in seq[0][1])
+check("second opinion section written",
+      "Second Opinion — Claude" in out7s.read_text())
+sys.argv = ["debate_room.py", "simulate", "--cast-roles", "A,B",
+            "--output", str(tmp / "y.md"), "Task"]
+check("bad cast roles rejected", dr.main() == 2)
+
 print()
 print("FAILED: " + ", ".join(failures) if failures else "All tests passed.")
 sys.exit(1 if failures else 0)
