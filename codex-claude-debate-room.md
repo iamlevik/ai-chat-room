@@ -277,7 +277,7 @@ local file: it runs nothing and sends nothing anywhere by itself.
 Every run accepts these flags (lower effort consumes less quota):
 
 ```text
---codex-model NAME    --codex-effort  minimal|low|medium|high
+--codex-model NAME    --codex-effort  low|medium|high
 --claude-model NAME   --claude-effort low|medium|high|xhigh|max
 --grok-model NAME     (Grok has no documented effort control)
 --timeout SECONDS     (per model call; default 1800)
