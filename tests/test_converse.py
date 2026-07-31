@@ -240,6 +240,58 @@ check("resumed pass streak ends after one call", rc == 0 and len(calls) == 1,
       f"calls={len(calls)}")
 check("seeded early end recorded", "both agents passed" in seed.read_text())
 
+
+# 13. Spice: personas, oxford format, and a third-agent verdict.
+def spice_fake(agent, prompt, work_dir, options):
+    calls.append((agent, prompt))
+    return "text\nAgreement: 7/10"
+
+dr.run_agent = spice_fake
+calls.clear()
+outs = tmp / "spice.md"
+sys.argv = ["debate_room.py", "converse", "--rounds", "2", "--format", "oxford",
+            "--starter-persona", "grumpy SRE", "--verdict",
+            "--output", str(outs), "Topic"]
+rc = dr.main()
+check("spiced conversation exits 0", rc == 0, f"rc={rc}")
+check("verdict adds a fifth call by the third agent",
+      [a for a, _ in calls] == ["codex", "claude", "codex", "claude", "grok"],
+      str([a for a, _ in calls]))
+check("persona reaches only the starter",
+      "grumpy SRE" in calls[0][1] and "grumpy SRE" not in calls[1][1])
+check("oxford cues by phase",
+      "opening statement" in calls[0][1] and "closing statement" in calls[3][1])
+check("verdict prompt judges the transcript", "impartial moderator" in calls[4][1])
+check("verdict section written", "Moderator Verdict — Grok" in outs.read_text())
+
+calls.clear()
+sys.argv = ["debate_room.py", "converse", "--rounds", "2", "--format", "socratic",
+            "--output", str(tmp / "soc.md"), "Topic"]
+dr.main()
+check("socratic responder is questions-only",
+      "ONLY ask probing questions" in calls[1][1])
+
+calls.clear()
+sys.argv = ["debate_room.py", "converse", "--resume-from", str(outs)]
+check("verdict-completed conversation resume is a no-op",
+      dr.main() == 0 and calls == [], str(calls))
+
+
+# 14. Verdict judge may be a participant vendor, with its own persona.
+calls.clear()
+outv = tmp / "verdict-participant.md"
+sys.argv = ["debate_room.py", "converse", "--rounds", "1", "--verdict",
+            "--verdict-agent", "claude",
+            "--judge-persona", "no-nonsense arbiter",
+            "--output", str(outv), "Topic"]
+rc = dr.main()
+check("participant verdict judge allowed", rc == 0
+      and [a for a, _ in calls] == ["codex", "claude", "claude"],
+      str([a for a, _ in calls]))
+check("judge persona reaches the verdict prompt",
+      "no-nonsense arbiter" in calls[2][1]
+      and "no-nonsense arbiter" not in calls[1][1])
+
 print()
 print("FAILED: " + ", ".join(failures) if failures else "All converse tests passed.")
 sys.exit(1 if failures else 0)

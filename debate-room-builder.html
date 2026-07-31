@@ -95,10 +95,71 @@
         <label for="max-words">Words per turn (60–400)</label>
         <input type="number" id="max-words" min="60" max="400" value="180">
       </div>
-      <label class="check" style="grid-column:1/-1">
-        <input type="checkbox" id="interactive">
-        Pause after each turn so I can leave a note (<code>--interactive</code>)
-      </label>
+      <div class="field">
+        <label for="format">Format</label>
+        <select id="format">
+          <option value="">Free flow</option>
+          <option value="oxford">Oxford — openings, rebuttals, closings</option>
+          <option value="socratic">Socratic — responder only asks questions</option>
+          <option value="steelman">Steelman — swap positions halfway</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Moderator</label>
+        <label class="check"><input type="checkbox" id="verdict">
+          Third-agent verdict after the last turn (<code>--verdict</code>, +1 call)</label>
+      </div>
+      <div class="field">
+        <label for="starter-persona">Persona — speaks first (pick or type your own)</label>
+        <input type="text" id="starter-persona" list="persona-presets"
+          placeholder="e.g. ruthless pragmatist">
+      </div>
+      <div class="field">
+        <label for="responder-persona">Persona — responds (pick or type your own)</label>
+        <input type="text" id="responder-persona" list="persona-presets"
+          placeholder="e.g. cautious auditor">
+      </div>
+    </div>
+    <datalist id="persona-presets">
+      <option>Ruthless pragmatist — ship fast, cut scope, hates gold-plating</option>
+      <option>Cautious auditor — risk-first, demands evidence for every claim</option>
+      <option>Visionary architect — optimizes for where the system should be in five years</option>
+      <option>Scrappy startup CTO — obsessed with cost and speed over polish</option>
+      <option>Devil's advocate — argues the least popular defensible position</option>
+    </datalist>
+    <div class="row" id="real-options" style="margin-top:0.75rem">
+      <span style="font-size:0.9rem;color:var(--muted)">Extras:</span>
+      <label class="radio"><input type="radio" name="realextra" value="none" checked> Standard — 3 calls</label>
+      <label class="radio"><input type="radio" name="realextra" value="tribunal"> Tribunal — second reviewer (+1 call)</label>
+      <label class="radio"><input type="radio" name="realextra" value="rebuttal"> Rebuttal exchange (+2 calls)</label>
+    </div>
+    <div class="grid2" id="tribunal-options" style="margin-top:0.75rem;display:none">
+      <div class="field">
+        <label for="judge">Judge (second reviewer — any agent except the primary)</label>
+        <select id="judge"></select>
+      </div>
+      <div class="field">
+        <label for="judge-persona">Judge persona (pick or type your own)</label>
+        <input type="text" id="judge-persona" list="persona-presets"
+          placeholder="e.g. stern evidence-first judge">
+      </div>
+    </div>
+    <div class="grid2" id="simulate-options" style="margin-top:0.75rem;display:none">
+      <div class="field">
+        <label for="cast">Cast</label>
+        <select id="cast">
+          <option value="">Advocate / Skeptic / Moderator</option>
+          <option value="product">Product Manager / Staff Engineer / CFO</option>
+          <option value="redteam">Red Team / Blue Team / Judge</option>
+          <option value="__custom__">Custom…</option>
+        </select>
+        <input type="text" id="cast-custom" class="custom-model" placeholder="Founder, Investor, Customer">
+      </div>
+      <div class="field">
+        <label>Cross-check</label>
+        <label class="check"><input type="checkbox" id="second-opinion">
+          Second opinion from the other vendor (<code>--second-opinion</code>, +1 call)</label>
+      </div>
     </div>
   </fieldset>
 
@@ -259,8 +320,17 @@
     const quote = shell === "posix" ? quotePosix : quotePowershell;
     const args = [mode];
 
+    const third = AGENTS.find((a) => a !== lead &&
+      (mode === "simulate" || a !== radio("partner")));
     if (mode === "real") {
       args.push("--primary", lead, "--reviewer", radio("partner"));
+      const extra = radio("realextra");
+      if (extra === "tribunal") {
+        args.push("--second-reviewer", $("judge").value || third);
+        const jp = $("judge-persona").value.trim();
+        if (jp) args.push("--judge-persona", quote(jp));
+      }
+      if (extra === "rebuttal") args.push("--rebuttal");
     } else if (mode === "converse") {
       args.push("--starter", lead, "--responder", radio("partner"));
       const rounds = parseInt($("rounds").value, 10);
@@ -268,8 +338,21 @@
       const words = parseInt($("max-words").value, 10);
       if (words && words !== 180) args.push("--max-words", String(words));
       if ($("interactive").checked) args.push("--interactive");
+      if ($("format").value) args.push("--format", $("format").value);
+      const sp = $("starter-persona").value.trim();
+      if (sp) args.push("--starter-persona", quote(sp));
+      const rp = $("responder-persona").value.trim();
+      if (rp) args.push("--responder-persona", quote(rp));
+      if ($("verdict").checked) args.push("--verdict");
     } else {
       args.push("--agent", lead);
+      if ($("cast").value === "__custom__") {
+        const roles = $("cast-custom").value.trim();
+        if (roles) args.push("--cast-roles", quote(roles));
+      } else if ($("cast").value) {
+        args.push("--cast", $("cast").value);
+      }
+      if ($("second-opinion").checked) args.push("--second-opinion");
     }
 
     for (const agent of participants()) {
@@ -305,6 +388,25 @@
       mode === "real" ? "Reviewer (critiques):" : "Responds:";
     $("partner-row").style.display = mode === "simulate" ? "none" : "";
     $("converse-options").style.display = mode === "converse" ? "" : "none";
+    $("real-options").style.display = mode === "real" ? "" : "none";
+    $("simulate-options").style.display =
+      mode === "simulate" ? "" : "none";
+    $("tribunal-options").style.display =
+      mode === "real" && radio("realextra") === "tribunal" ? "" : "none";
+    const judgeSel = $("judge");
+    const prevJudge = judgeSel.value;
+    judgeSel.innerHTML = "";
+    for (const a of AGENTS) {
+      if (a === lead) continue;
+      const o = document.createElement("option");
+      o.value = a; o.textContent = a[0].toUpperCase() + a.slice(1);
+      judgeSel.appendChild(o);
+    }
+    const fallbackJudge = AGENTS.find((a) => a !== lead &&
+      (mode === "simulate" || a !== radio("partner")));
+    judgeSel.value = [...judgeSel.options].some((o) => o.value === prevJudge)
+      ? prevJudge : fallbackJudge;
+    $("cast-custom").classList.toggle("visible", $("cast").value === "__custom__");
 
     renderPartnerOptions();
     const active = participants();

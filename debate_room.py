@@ -32,6 +32,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import parse_qs, urlparse
 
 
 FORBIDDEN_ENV_VARS = (
@@ -73,6 +74,35 @@ CODEX_MODEL_EXAMPLES = ("gpt-5.6-sol",)
 # From Grok Build docs as of July 2026; not verified on this machine.
 GROK_MODEL_EXAMPLES = ("grok-build-0.1", "grok-4.3")
 
+FORMAT_CHOICES = ("free", "oxford", "socratic", "steelman")
+
+PERSONA_PRESETS = (
+    "Ruthless pragmatist — ship fast, cut scope, hates gold-plating",
+    "Cautious auditor — risk-first, demands evidence for every claim",
+    "Visionary architect — optimizes for where the system should be in five years",
+    "Scrappy startup CTO — obsessed with cost and speed over polish",
+    "Devil's advocate — argues the least popular defensible position",
+)
+
+CAST_PRESETS = {
+    "classic": ("Advocate", "Skeptic", "Moderator"),
+    "product": ("Product Manager", "Staff Engineer", "CFO"),
+    "redteam": ("Red Team", "Blue Team", "Judge"),
+}
+
+STAGE_SECOND_CRITIQUE = "Second Critical Review"
+STAGE_REBUTTAL = "Rebuttal"
+STAGE_UPDATED_CRITIQUE = "Updated Critical Review"
+STAGE_VERDICT = "Moderator Verdict"
+STAGE_SIMULATED = "Simulated Debate"
+STAGE_SECOND_OPINION = "Second Opinion"
+EXTENDED_STAGE_TITLES = (
+    STAGE_SECOND_CRITIQUE, STAGE_REBUTTAL, STAGE_UPDATED_CRITIQUE, STAGE_VERDICT,
+    STAGE_SIMULATED, STAGE_SECOND_OPINION,
+)
+
+HISTORY_FILE_RE = re.compile(r"^debate-(real|converse|simulate)-\d{8}-\d{6}\.md$")
+
 CONVERSE_DEFAULT_ROUNDS = 2
 # Hard cap on automated conversation length: at most 24 model calls per run.
 MAX_CONVERSE_ROUNDS = 12
@@ -90,6 +120,22 @@ CALL_TIMEOUT = 1800
 
 def default_partner(lead: str) -> str:
     return "claude" if lead != "claude" else "codex"
+
+
+def remaining_agent(a: str, b: str) -> str:
+    return next(name for name in AGENT_NAMES if name not in (a, b))
+
+
+def resolve_cast(args: argparse.Namespace) -> tuple[str, str, str]:
+    if getattr(args, "cast_roles", None):
+        roles = tuple(r.strip() for r in args.cast_roles.split(",") if r.strip())
+        if len(roles) != 3:
+            raise DebateError(
+                '--cast-roles needs exactly three comma-separated roles, '
+                'e.g. "Founder,Investor,Customer".'
+            )
+        return roles
+    return CAST_PRESETS[getattr(args, "cast", "classic")]
 
 CLI_PATHS: dict[str, str] = {}
 
@@ -437,9 +483,17 @@ Use exactly these headings:
 """
 
 
-def critique_prompt(task: str, proposal: str, primary_name: str) -> str:
+def critique_prompt(
+    task: str, proposal: str, primary_name: str, persona: str | None = None
+) -> str:
+    persona_block = ""
+    if persona:
+        persona_block = (
+            f"\nYOUR PERSONA\n{persona}\n"
+            "Stay in character throughout, but keep the critique substantive.\n"
+        )
     return f"""You are the independent critical reviewer in a two-agent debate.
-
+{persona_block}
 ORIGINAL TASK
 {task}
 
@@ -480,7 +534,14 @@ measurable outcome even if it stops before the final decision.
 """
 
 
-def final_prompt(task: str, original: str, review: str, primary_name: str, reviewer_name: str) -> str:
+def final_prompt(
+    task: str,
+    original: str,
+    review: str,
+    primary_name: str,
+    reviewer_name: str,
+    extra_sections: str = "",
+) -> str:
     return f"""You are {primary_name}, responsible for the final decision after an
 independent review by {reviewer_name}.
 
@@ -492,8 +553,10 @@ YOUR ORIGINAL PROPOSAL
 
 {reviewer_name.upper()} REVIEW
 {review}
-
-Produce the final recommendation.
+{extra_sections}
+Produce the final recommendation. Where multiple reviews or a rebuttal
+exchange appear above, reconcile all of them — note where reviewers disagreed
+with each other and which position you adopted.
 
 Requirements:
 - Address the reviewer's strongest criticism directly.
@@ -520,7 +583,10 @@ Use exactly these headings:
 """
 
 
-def simulation_prompt(task: str) -> str:
+def simulation_prompt(
+    task: str, cast: tuple[str, str, str] = CAST_PRESETS["classic"]
+) -> str:
+    advocate, skeptic, moderator = cast
     return f"""Analyze the task as a structured expert debate.
 
 TASK
@@ -528,37 +594,137 @@ TASK
 
 Simulate three participants:
 
-1. ADVOCATE
-Argues for the strongest practical solution.
+1. {advocate.upper()}
+Argues for the strongest practical solution from their perspective.
 
-2. SKEPTIC
+2. {skeptic.upper()}
 Challenges assumptions, identifies failure scenarios and hidden costs, and
 argues for a materially different approach where justified.
 
-3. MODERATOR
+3. {moderator.upper()}
 Evaluates both positions and makes the final decision.
 
 Rules:
 - Maximum 800 words for the entire response.
-- Advocate and Skeptic must genuinely disagree on at least two material points.
+- {advocate} and {skeptic} must genuinely disagree on at least two material points.
 - Do not create artificial disagreement over trivial details.
 - Each side must present the strongest version of its position.
 - Separate facts from assumptions.
 - State what evidence would change the decision.
-- The Moderator must not automatically choose a compromise.
+- {moderator} must not automatically choose a compromise.
 - Do not use tools, inspect files, execute commands, or browse.
 
 Use exactly these headings:
 
-## Opening Position — Advocate
-## Opening Challenge — Skeptic
-## Advocate Response
-## Skeptic Rebuttal
-## Moderator Evaluation
+## Opening Position — {advocate}
+## Opening Challenge — {skeptic}
+## {advocate} Response
+## {skeptic} Rebuttal
+## {moderator} Evaluation
 ## Final Decision
 ## Recommended Plan
 ## Unresolved Questions
 ## Confidence
+"""
+
+
+def verdict_prompt(
+    task: str,
+    transcript: list[tuple[str, str | None, str]],
+    judge: str,
+    starter: str,
+    responder: str,
+    persona: str | None = None,
+) -> str:
+    persona_block = ""
+    if persona:
+        persona_block = (
+            f"\nYOUR PERSONA\n{persona}\n"
+            "Stay in character throughout, but judge on substance.\n"
+        )
+    return f"""You are {judge.title()}, an impartial moderator. {starter.title()} and
+{responder.title()} just finished the conversation below. Deliver your verdict.
+{persona_block}
+TOPIC
+{task}
+
+TRANSCRIPT
+{render_transcript(transcript)}
+
+Rules:
+- Maximum 250 words.
+- Judge the arguments as made in the transcript, not what could have been said.
+- Do not split the difference out of politeness; if one side argued better, say so.
+- Do not use tools, inspect files, execute commands, or browse.
+
+Use exactly these headings:
+
+## Ruling
+## What {starter.title()} Got Right
+## What {responder.title()} Got Right
+## Final Recommendation
+"""
+
+
+def rebuttal_prompt(task: str, proposal: str, critique: str, primary_name: str,
+                    reviewer_name: str) -> str:
+    return f"""You are {primary_name.title()}. {reviewer_name.title()} just reviewed your proposal.
+Respond to the critique before the final decision.
+
+ORIGINAL TASK
+{task}
+
+YOUR PROPOSAL
+{proposal}
+
+{reviewer_name.upper()} CRITIQUE
+{critique}
+
+Rules:
+- Maximum 300 words.
+- Defend what deserves defending, concede what does not, and say which parts
+  of the plan you are amending as a result.
+- Do not simply restate the proposal.
+- Do not use tools, inspect files, execute commands, or browse.
+
+Use exactly these headings:
+
+## Defended
+## Conceded
+## Amendments
+"""
+
+
+def updated_critique_prompt(task: str, proposal: str, critique: str,
+                            rebuttal: str, primary_name: str) -> str:
+    return f"""You are the independent critical reviewer. {primary_name.title()} has rebutted
+your critique. Update your review in light of the rebuttal.
+
+ORIGINAL TASK
+{task}
+
+PROPOSAL
+{proposal}
+
+YOUR ORIGINAL CRITIQUE
+{critique}
+
+{primary_name.upper()} REBUTTAL
+{rebuttal}
+
+Rules:
+- Maximum 250 words.
+- Withdraw objections the rebuttal genuinely answered; sharpen the ones it did not.
+- Do not use tools, inspect files, execute commands, or browse.
+
+Use exactly these headings:
+
+## Withdrawn Objections
+## Standing Objections
+## Agreement Score
+## Confidence
+
+Under "Agreement Score", give a single line "N/10" with one justifying sentence.
 """
 
 
@@ -572,6 +738,50 @@ def render_transcript(transcript: list[tuple[str, str | None, str]]) -> str:
     return "\n\n".join(parts)
 
 
+def format_rules(fmt: str, turn_no: int, total_turns: int, is_starter: bool) -> str:
+    if fmt == "oxford":
+        if turn_no <= 2:
+            return (
+                "\n- Oxford format — opening statement: present your strongest "
+                "case; do not address the other side's points yet."
+            )
+        if turn_no > total_turns - 2:
+            return (
+                "\n- Oxford format — closing statement: summarize your case and "
+                "the single strongest reason you should prevail. No new arguments."
+            )
+        return (
+            "\n- Oxford format — rebuttal: attack the weakest load-bearing point "
+            "in the other side's last statement."
+        )
+    if fmt == "socratic":
+        if is_starter:
+            return (
+                "\n- Socratic format: you hold the position; answer the questions "
+                "directly, conceding wherever a question exposes a real gap."
+            )
+        if turn_no > total_turns - 2:
+            return (
+                "\n- Socratic format — final turn: state what the questioning "
+                "revealed — which parts of the position survived and which did not."
+            )
+        return (
+            "\n- Socratic format: you may ONLY ask probing questions — no "
+            "assertions of your own. Ask at most two, aimed at the weakest "
+            "assumption (this overrides the one-question rule)."
+        )
+    if fmt == "steelman":
+        if turn_no <= total_turns // 2:
+            return (
+                "\n- Steelman format — first half: argue your own genuine position."
+            )
+        return (
+            "\n- Steelman format — second half: now argue the OPPOSITE of the "
+            "position you took earlier, as convincingly as you can."
+        )
+    return ""
+
+
 def conversation_prompt(
     task: str,
     transcript: list[tuple[str, str | None, str]],
@@ -581,6 +791,9 @@ def conversation_prompt(
     total_turns: int,
     final_round: bool,
     max_words: int = CONVERSE_DEFAULT_MAX_WORDS,
+    persona: str | None = None,
+    fmt: str = "free",
+    is_starter: bool = True,
 ) -> str:
     closing = ""
     if final_round:
@@ -589,10 +802,17 @@ def conversation_prompt(
             "you both agree on, and be explicit about any remaining "
             "disagreement before closing."
         )
+    closing += format_rules(fmt, turn_no, total_turns, is_starter)
+    persona_block = ""
+    if persona:
+        persona_block = (
+            f"\nYOUR PERSONA\n{persona}\n"
+            "Stay in character throughout, but keep every argument substantive.\n"
+        )
     return f"""You are {speaker.title()}, in a frank working conversation with {listener.title()},
 another AI engineer. A human observer may occasionally leave a note you should
 take into account.
-
+{persona_block}
 TOPIC
 {task}
 
@@ -647,6 +867,7 @@ def parse_report_sections(path: Path) -> dict[str, str]:
         return any(
             title.startswith(f"{stage} — ")
             for stage in (STAGE_PROPOSAL, STAGE_CRITIQUE, STAGE_FINAL)
+            + EXTENDED_STAGE_TITLES
         )
 
     sections: dict[str, str] = {}
@@ -674,6 +895,14 @@ def load_resume_state(
     task = sections.get("Task", "").strip()
     if not task:
         raise DebateError(f"No '## Task' section found in resume file: {path}")
+
+    for title in sections:
+        if any(title.startswith(f"{stage} — ") for stage in
+               (STAGE_SECOND_CRITIQUE, STAGE_REBUTTAL, STAGE_UPDATED_CRITIQUE)):
+            raise DebateError(
+                "This report came from an extended debate (tribunal or "
+                "rebuttal); extended debates are not resumable."
+            )
 
     stages: dict[str, str] = {}
     primary: str | None = None
@@ -836,6 +1065,20 @@ def prompt_agent(title: str, exclude: str | None = None) -> str:
     return choice
 
 
+def prompt_persona(agent: str, role: str) -> str | None:
+    options: list[tuple[str | None, str]] = [(None, "No persona")]
+    options.extend((preset, preset) for preset in PERSONA_PRESETS)
+    options.append(("__custom__", "Custom (type your own)"))
+    choice = prompt_choice(f"{agent.title()} ({role}) — persona:", options)
+    if choice != "__custom__":
+        return choice
+    while True:
+        text = input("Persona: ").strip()
+        if text:
+            return text
+        print("Describe the persona, or Ctrl+C to cancel.")
+
+
 def prompt_task() -> list[str]:
     print("\nTask — type the question, or @path/to/task.md to read it from a file:")
     while True:
@@ -871,6 +1114,25 @@ def run_wizard() -> list[str] | None:
         lead = prompt_agent("Primary agent (proposes and finalizes):")
         reviewer = prompt_agent("Reviewer (critiques the proposal):", exclude=lead)
         argv += ["--primary", lead, "--reviewer", reviewer]
+        extra = prompt_choice(
+            "Extras:",
+            [
+                (None, "Standard — 3 calls"),
+                ("tribunal", "Tribunal — second independent critique (+1 call)"),
+                ("rebuttal", "Rebuttal exchange (+2 calls)"),
+            ],
+        )
+        if extra == "tribunal":
+            judge = prompt_agent(
+                "Tribunal judge (second reviewer; any agent except the primary):",
+                exclude=lead,
+            )
+            argv += ["--second-reviewer", judge]
+            judge_persona = prompt_persona(judge, "judge")
+            if judge_persona:
+                argv += ["--judge-persona", judge_persona]
+        elif extra == "rebuttal":
+            argv.append("--rebuttal")
         agents = (lead, reviewer)
     elif mode == "converse":
         lead = prompt_agent("Who speaks first:")
@@ -895,10 +1157,41 @@ def run_wizard() -> list[str] | None:
             [(None, "No — let them talk"), ("--interactive", "Yes — I may interject")],
         ):
             argv.append("--interactive")
+        fmt = prompt_choice(
+            "Format:",
+            [
+                (None, "Free flow"),
+                ("oxford", "Oxford — openings, rebuttals, closings"),
+                ("socratic", "Socratic — responder only asks questions"),
+                ("steelman", "Steelman — swap positions halfway"),
+            ],
+        )
+        if fmt:
+            argv += ["--format", fmt]
+        if prompt_choice(
+            "Moderator verdict by the third agent after the last turn (+1 call)?",
+            [(None, "No"), ("--verdict", "Yes")],
+        ):
+            argv.append("--verdict")
         agents = (lead, responder)
     else:
         lead = prompt_agent("Agent to run the simulation:")
         argv += ["--agent", lead]
+        cast = prompt_choice(
+            "Cast:",
+            [
+                (None, "Advocate / Skeptic / Moderator"),
+                ("product", "Product Manager / Staff Engineer / CFO"),
+                ("redteam", "Red Team / Blue Team / Judge"),
+            ],
+        )
+        if cast:
+            argv += ["--cast", cast]
+        if prompt_choice(
+            "Second opinion from the other vendor (+1 call)?",
+            [(None, "No"), ("--second-opinion", "Yes")],
+        ):
+            argv.append("--second-opinion")
         agents = (lead,)
 
     for agent in agents:
@@ -914,6 +1207,12 @@ def run_wizard() -> list[str] | None:
         effort = prompt_effort(agent, role)
         if effort:
             argv += [f"--{agent}-effort", effort]
+        if mode == "converse":
+            persona = prompt_persona(agent, role)
+            if persona:
+                flag = ("--starter-persona" if agent == lead
+                        else "--responder-persona")
+                argv += [flag, persona]
 
     argv += prompt_task()
 
@@ -1063,6 +1362,10 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
   .seg button.on.grok { color: var(--grok); }
   .custom-model { margin-top: 0.4rem; display: none; }
   .custom-model.visible { display: block; }
+  .opt-check { display: flex; align-items: center; gap: 0.45rem;
+    margin-top: 0.4rem; font-size: 0.9rem; text-transform: none;
+    letter-spacing: 0; color: var(--text); font-weight: 500; cursor: pointer; }
+  .opt-check input { width: auto; }
   .mode-seg { margin: 0 0 0.9rem; }
   .mode-seg button { padding: 0.5rem 0; }
   .mode-seg button.on { color: var(--accent); border-color: var(--accent); }
@@ -1088,6 +1391,38 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
   #start:hover { background: var(--accent-2); }
   #start-error { color: var(--err); font-size: 0.85rem; margin-top: 0.5rem;
     text-align: center; }
+
+  /* ── History sidebar ────────────────────────────────── */
+  #shell { flex: 1; display: flex; min-height: 0; }
+  #sidebar { width: 300px; flex: none; background: var(--panel);
+    border-right: 1px solid var(--border); overflow-y: auto;
+    display: flex; flex-direction: column; }
+  .side-head { display: flex; align-items: center; gap: 0.5rem;
+    padding: 0.75rem 1rem; font-weight: 700; font-size: 0.9rem;
+    border-bottom: 1px solid var(--border); position: sticky; top: 0;
+    background: var(--panel); z-index: 1; }
+  .side-head button { padding: 0.22rem 0.6rem; font-size: 0.72rem; }
+  .hist-item { padding: 0.7rem 1rem; border-bottom: 1px solid var(--border);
+    cursor: pointer; position: relative; }
+  .hist-item:hover { background: var(--panel-2); }
+  .hist-item.active { background: var(--panel-2);
+    box-shadow: inset 3px 0 0 var(--accent); }
+  .hist-item .task { font-size: 0.85rem; line-height: 1.35;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; margin-bottom: 0.3rem; padding-right: 1.3rem; }
+  .hist-item .meta-row { display: flex; align-items: center; gap: 0.45rem;
+    font-size: 0.68rem; color: var(--muted); }
+  .mode-chip { font-size: 0.62rem; font-weight: 700; text-transform: uppercase;
+    color: var(--accent); border: 1px solid var(--accent); border-radius: 99px;
+    padding: 0.05rem 0.45rem; flex: none; }
+  .hist-item .del { position: absolute; top: 0.5rem; right: 0.5rem;
+    background: none; border: 0; color: var(--muted); font-size: 1rem;
+    padding: 0.1rem 0.35rem; display: none; cursor: pointer; }
+  .hist-item:hover .del { display: block; }
+  .hist-item .del:hover { color: var(--err); }
+  .hist-empty { padding: 1rem; color: var(--muted); font-size: 0.85rem; }
+  @media (max-width: 760px) { #sidebar { position: absolute; z-index: 5;
+    top: 0; bottom: 0; box-shadow: var(--shadow); } }
 
   /* ── Chat ───────────────────────────────────────────── */
   .topic-chip {
@@ -1153,10 +1488,20 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
     style="font-weight:400;color:var(--muted)">· Chat Room</span></div>
   <span class="pill" id="status">idle</span>
   <div id="scores"></div>
+  <button id="history-btn" class="ghost">History</button>
   <button id="again" class="ghost" style="display:none">New conversation</button>
   <button id="stop" class="danger" style="display:none">End</button>
 </header>
 
+<div id="shell">
+<aside id="sidebar" style="display:none">
+  <div class="side-head">
+    History
+    <span style="flex:1"></span>
+    <button id="hist-delete-all" class="danger">Clear all</button>
+  </div>
+  <div id="hist-list"></div>
+</aside>
 <main id="main"><div class="col">
   <section id="setup">
     <h2>Start a debate</h2>
@@ -1177,6 +1522,12 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
           placeholder="model name">
         <label>Effort</label>
         <select id="starter-effort"></select>
+        <div class="persona-field">
+          <label>Persona (optional)</label>
+          <select id="starter-persona-select"></select>
+          <input type="text" id="starter-persona" class="custom-model"
+            placeholder="describe the persona">
+        </div>
       </div>
       <div class="vs" id="vs-col"><button id="swap" title="Swap sides">⇄</button></div>
       <div class="side" id="side-responder">
@@ -1190,6 +1541,12 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
           placeholder="model name">
         <label>Effort</label>
         <select id="responder-effort"></select>
+        <div class="persona-field">
+          <label>Persona (optional)</label>
+          <select id="responder-persona-select"></select>
+          <input type="text" id="responder-persona" class="custom-model"
+            placeholder="describe the persona">
+        </div>
       </div>
     </div>
     <div class="knobs" id="knobs">
@@ -1198,14 +1555,84 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
       <div><label for="maxwords">Words per turn (60–400)</label>
         <input id="maxwords" type="number" min="60" max="400" value="180"></div>
     </div>
+    <div id="extras-converse">
+      <div class="knobs">
+        <div>
+          <label for="format">Format</label>
+          <select id="format">
+            <option value="free">Free flow</option>
+            <option value="oxford">Oxford — openings, rebuttals, closings</option>
+            <option value="socratic">Socratic — responder only asks questions</option>
+            <option value="steelman">Steelman — swap positions halfway</option>
+          </select>
+        </div>
+        <div>
+          <label>Moderator</label>
+          <label class="opt-check">
+            <input type="checkbox" id="verdict">
+            <span>Verdict after the last turn (+1 call)</span>
+          </label>
+          <select id="verdict-judge-select" style="margin-top:0.35rem"></select>
+        </div>
+      </div>
+    </div>
+    <div id="extras-real" style="display:none">
+      <label>Extras</label>
+      <div class="seg" id="real-extras-seg"></div>
+      <p class="hint" id="real-extras-hint"></p>
+      <div class="knobs" id="tribunal-judge-row" style="display:none">
+        <div>
+          <label>Judge (second reviewer)</label>
+          <select id="judge"></select>
+        </div>
+        <div>
+          <label>Judge persona (optional)</label>
+          <select id="judge-persona-select"></select>
+          <input type="text" id="judge-persona" class="custom-model"
+            placeholder="describe the persona">
+        </div>
+      </div>
+    </div>
+    <div id="extras-simulate" style="display:none">
+      <div class="knobs">
+        <div>
+          <label for="cast">Cast</label>
+          <select id="cast">
+            <option value="classic">Advocate / Skeptic / Moderator</option>
+            <option value="product">Product Manager / Staff Engineer / CFO</option>
+            <option value="redteam">Red Team / Blue Team / Judge</option>
+            <option value="__custom__">Custom…</option>
+          </select>
+          <input type="text" id="cast-custom" class="custom-model"
+            placeholder="Founder, Investor, Customer">
+        </div>
+        <div>
+          <label>Cross-check</label>
+          <label class="opt-check">
+            <input type="checkbox" id="second-opinion">
+            <span>Second opinion from <b id="so-partner">Claude</b> (+1 call)</span>
+          </label>
+        </div>
+      </div>
+    </div>
     <button id="start">Start conversation</button>
     <div id="start-error"></div>
   </section>
   <section id="chat"></section>
 </div></main>
+</div>
 
 <footer>
-  <div class="composer">
+  <div class="composer" id="continue-bar" style="display:none">
+    <input id="continue-note"
+      placeholder="Optional: add your take before they resume…">
+    <input id="continue-rounds" type="number" min="1" max="11" value="1"
+      title="Extra rounds (each agent speaks once per round)"
+      style="flex:none;width:4.6rem;border-radius:10px">
+    <button id="continue-btn"
+      style="width:auto;border-radius:10px;padding:0 1.1rem">Continue</button>
+  </div>
+  <div class="composer" id="note-bar">
     <input id="note" placeholder="Say something to both agents…" disabled>
     <button id="send" disabled>➤</button>
   </div>
@@ -1229,8 +1656,50 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
     grok: [],
   };
   const AGREE_RE = /Agreement:\s*(\d{1,2})\s*\/\s*10\s*$/i;
+  const PERSONAS = [
+    "Ruthless pragmatist — ship fast, cut scope, hates gold-plating",
+    "Cautious auditor — risk-first, demands evidence for every claim",
+    "Visionary architect — optimizes for where the system should be in five years",
+    "Scrappy startup CTO — obsessed with cost and speed over polish",
+    "Devil's advocate — argues the least popular defensible position",
+  ];
   const sides = { starter: "codex", responder: "claude" };
   let showSetup = true;
+  let historyView = null;
+
+  // Stick to the newest message only while the user is already near the
+  // bottom; scrolling up to read pauses the auto-follow.
+  let stickToBottom = true;
+  $("main").addEventListener("scroll", () => {
+    const m = $("main");
+    stickToBottom = m.scrollHeight - m.scrollTop - m.clientHeight < 160;
+  });
+
+  function fillPersonaSelect(sel) {
+    sel.innerHTML = "";
+    const none = document.createElement("option");
+    none.value = ""; none.textContent = "No persona";
+    sel.appendChild(none);
+    for (const p of PERSONAS) {
+      const o = document.createElement("option");
+      o.value = p; o.textContent = p;
+      sel.appendChild(o);
+    }
+    const custom = document.createElement("option");
+    custom.value = "__custom__"; custom.textContent = "Custom…";
+    sel.appendChild(custom);
+  }
+  function personaOf(prefix) {
+    const v = $(prefix + "-select").value;
+    return v === "__custom__" ? $(prefix).value.trim() : v;
+  }
+  for (const prefix of ["starter-persona", "responder-persona", "judge-persona"]) {
+    fillPersonaSelect($(prefix + "-select"));
+    $(prefix + "-select").addEventListener("change", () => {
+      $(prefix).classList.toggle(
+        "visible", $(prefix + "-select").value === "__custom__");
+    });
+  }
 
   const MODES = {
     converse: { label: "Conversation", btn: "Start conversation",
@@ -1267,7 +1736,70 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
     $("side-responder").style.display = info.pair ? "" : "none";
     $("vs-col").style.display = info.pair ? "" : "none";
     $("knobs").style.display = mode === "converse" ? "" : "none";
+    $("extras-converse").style.display = mode === "converse" ? "" : "none";
+    $("extras-real").style.display = mode === "real" ? "" : "none";
+    $("extras-simulate").style.display = mode === "simulate" ? "" : "none";
+    document.querySelectorAll(".persona-field").forEach((el) => {
+      el.style.display = mode === "converse" ? "" : "none";
+    });
     $("start").textContent = info.btn;
+    syncRealExtras();
+    refreshLabels();
+  }
+
+  let realExtra = "none";
+  const REAL_EXTRAS = {
+    none: "Standard — 3 calls",
+    tribunal: "Tribunal — 4 calls",
+    rebuttal: "Rebuttal — 5 calls",
+  };
+  function remaining() {
+    return AGENTS.find((a) => a !== sides.starter && a !== sides.responder);
+  }
+  function syncRealExtras() {
+    const seg = $("real-extras-seg");
+    seg.innerHTML = "";
+    for (const key of Object.keys(REAL_EXTRAS)) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = REAL_EXTRAS[key];
+      b.className = key === realExtra ? "on" : "";
+      b.addEventListener("click", () => {
+        realExtra = key; syncRealExtras(); refreshLabels();
+      });
+      seg.appendChild(b);
+    }
+    $("tribunal-judge-row").style.display =
+      realExtra === "tribunal" ? "" : "none";
+  }
+  function fillAgentChoices(sel, exclude, fallback) {
+    const current = sel.value;
+    sel.innerHTML = "";
+    for (const a of AGENTS) {
+      if (exclude.includes(a)) continue;
+      const o = document.createElement("option");
+      o.value = a;
+      o.textContent = NAME[a] + (a === fallback ? " (outside the debate)" : "");
+      sel.appendChild(o);
+    }
+    sel.value = [...sel.options].some((o) => o.value === current)
+      ? current : fallback;
+  }
+  function refreshLabels() {
+    const third = remaining();
+    fillAgentChoices($("verdict-judge-select"), [], third);
+    fillAgentChoices($("judge"), [sides.starter], third);
+    $("so-partner").textContent =
+      NAME[sides.starter !== "claude" ? "claude" : "codex"];
+    $("real-extras-hint").textContent =
+      realExtra === "tribunal"
+        ? "A second independent critique before the final decision. The " +
+          "reviewer's vendor is allowed — every call is an independent " +
+          "session. Not resumable."
+        : realExtra === "rebuttal"
+          ? "Primary rebuts the critique, the reviewer updates it, then the " +
+            "final decision. Not resumable."
+          : "Proposal → critique → final decision. Resumable from the CLI.";
   }
 
   function avatar(agent, big) {
@@ -1308,6 +1840,7 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
         if (sides[other] === a) sides[other] = sides[side];
         sides[side] = a;
         syncSide("starter"); syncSide("responder");
+        refreshLabels();
       });
       seg.appendChild(b);
     }
@@ -1319,6 +1852,11 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
   $("swap").addEventListener("click", () => {
     [sides.starter, sides.responder] = [sides.responder, sides.starter];
     syncSide("starter"); syncSide("responder");
+    refreshLabels();
+  });
+  $("cast").addEventListener("change", () => {
+    $("cast-custom").classList.toggle(
+      "visible", $("cast").value === "__custom__");
   });
   for (const side of ["starter", "responder"]) {
     syncSide(side);
@@ -1359,10 +1897,11 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
     head.className = "head";
     head.appendChild(avatar(msg.speaker));
     const t = document.createElement("span");
-    t.textContent = msg.title + " — " + NAME[msg.speaker];
+    t.textContent = msg.title + " — " + (NAME[msg.speaker] || msg.speaker);
     head.appendChild(t);
     const n = document.createElement("small");
-    n.textContent = "stage " + msg.stage + "/" + msg.total;
+    n.textContent = msg.stage
+      ? "stage " + msg.stage + "/" + msg.total : "verdict";
     head.appendChild(n);
     const body = document.createElement("div");
     body.className = "stage-body";
@@ -1381,7 +1920,7 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
     body.className = "body";
     const meta = document.createElement("div");
     meta.className = "meta";
-    meta.textContent = NAME[msg.speaker] + " · turn " + msg.turn;
+    meta.textContent = (NAME[msg.speaker] || msg.speaker) + " · turn " + msg.turn;
     const b = document.createElement("div");
     b.className = "bubble";
     if (msg.pass) {
@@ -1418,6 +1957,12 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
         : state.status === "error" ? "error" : state.status;
     if (state.status === "error" && state.error) st.title = state.error;
     renderScores(state);
+    if (render.prevStatus === "running" && state.status !== "running"
+        && $("sidebar").style.display !== "none") {
+      loadHistoryList();
+    }
+    render.prevStatus = state.status;
+    if (historyView) return;
 
     const running = state.status === "running";
     const finished = ["done", "stopped", "error"].includes(state.status) &&
@@ -1432,6 +1977,11 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
     $("note").placeholder = running && !canNote
       ? "Notes are available in conversation mode"
       : "Say something to both agents…";
+    const canContinue = !running && state.mode === "converse" &&
+      ["done", "stopped"].includes(state.status) &&
+      state.transcript.some((m) => m.kind === "turn");
+    $("continue-bar").style.display = canContinue ? "" : "none";
+    $("note-bar").style.display = canContinue ? "none" : "";
     $("saved").textContent = state.output ? "Transcript: " + state.output : "";
 
     const key = [state.transcript.length, state.currentSpeaker,
@@ -1483,7 +2033,9 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
       row.appendChild(body);
       chat.appendChild(row);
     }
-    $("main").scrollTop = $("main").scrollHeight;
+    if (stickToBottom && !showSetup) {
+      $("main").scrollTop = $("main").scrollHeight;
+    }
   }
 
   async function poll() {
@@ -1499,7 +2051,158 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
   setInterval(poll, 1200);
   poll();
 
-  $("again").addEventListener("click", () => { showSetup = true; poll(); });
+  $("again").addEventListener("click", () => {
+    showSetup = true;
+    historyView = null;
+    $("setup").style.display = "";
+    $("again").style.display = "none";
+    lastKey = "";
+    $("main").scrollTop = 0;
+    stickToBottom = false;
+    poll();
+  });
+
+  $("continue-btn").addEventListener("click", async () => {
+    const rounds = parseInt($("continue-rounds").value, 10) || 1;
+    const res = await fetch("/api/continue", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note: $("continue-note").value.trim(), rounds }) });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      $("saved").textContent = err.error || ("HTTP " + res.status);
+      return;
+    }
+    $("continue-note").value = "";
+    showSetup = false;
+    stickToBottom = true;
+    lastKey = "";
+    poll();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !historyView) return;
+    historyView = null;
+    lastKey = "";
+    poll();
+    loadHistoryList();
+  });
+
+  /* ── Local history (left sidebar) ──────────────────── */
+  async function loadHistoryList() {
+    const list = $("hist-list");
+    const data = await (await fetch("/api/history")).json();
+    list.innerHTML = "";
+    if (!data.items.length) {
+      list.innerHTML =
+        '<p class="hist-empty">No saved debates in this folder yet.</p>';
+      return;
+    }
+    for (const item of data.items) {
+      const row = document.createElement("div");
+      row.className = "hist-item" +
+        (historyView && historyView.file === item.file ? " active" : "");
+      row.title = item.file;
+      const task = document.createElement("div");
+      task.className = "task";
+      task.textContent = item.task || "(no topic)";
+      const meta = document.createElement("div");
+      meta.className = "meta-row";
+      const chip = document.createElement("span");
+      chip.className = "mode-chip";
+      chip.textContent = item.mode;
+      const when = document.createElement("span");
+      when.textContent = item.modified + " · " + item.entries + " entries";
+      meta.append(chip, when);
+      const del = document.createElement("button");
+      del.className = "del";
+      del.textContent = "✕";
+      del.title = "Delete";
+      del.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (!confirm("Delete " + item.file + "? This cannot be undone.")) return;
+        await fetch("/api/history/delete", { method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file: item.file }) });
+        if (historyView && historyView.file === item.file) {
+          historyView = null; lastKey = ""; poll();
+        }
+        loadHistoryList();
+      });
+      row.addEventListener("click", () => openHistory(item.file));
+      row.append(task, meta, del);
+      list.appendChild(row);
+    }
+  }
+
+  async function openHistory(file) {
+    const res = await fetch("/api/history/item?file=" + encodeURIComponent(file));
+    if (!res.ok) return;
+    historyView = await res.json();
+    renderHistoryView();
+    loadHistoryList();
+  }
+
+  function renderHistoryView() {
+    $("setup").style.display = "none";
+    $("again").style.display = "none";
+    $("continue-bar").style.display = "none";
+    $("note-bar").style.display = "";
+    const chat = $("chat");
+    chat.innerHTML = "";
+    const bar = document.createElement("div");
+    bar.className = "note-chip";
+    bar.textContent = "Viewing saved debate " + historyView.file + "  ·  ";
+    const back = document.createElement("a");
+    back.href = "#";
+    back.textContent = "close";
+    back.addEventListener("click", (e) => {
+      e.preventDefault();
+      historyView = null;
+      lastKey = "";
+      poll();
+    });
+    bar.appendChild(back);
+    chat.appendChild(bar);
+    if (historyView.task) {
+      const t = document.createElement("div");
+      t.className = "topic-chip";
+      t.innerHTML = "<b>Topic</b> — ";
+      t.appendChild(document.createTextNode(historyView.task));
+      chat.appendChild(t);
+    }
+    const fakeState = { starter: historyView.starter || "codex" };
+    for (const msg of historyView.entries) {
+      if (msg.kind === "note") {
+        const d = document.createElement("div");
+        d.className = "note-chip";
+        d.textContent = "You — " + msg.text;
+        chat.appendChild(d);
+      } else if (msg.kind === "stage") {
+        chat.appendChild(stageCard(msg));
+      } else {
+        chat.appendChild(bubbleFor(msg, fakeState));
+      }
+    }
+    $("main").scrollTop = 0;
+  }
+
+  $("history-btn").addEventListener("click", () => {
+    const bar = $("sidebar");
+    const show = bar.style.display === "none";
+    bar.style.display = show ? "" : "none";
+    if (show) loadHistoryList();
+  });
+  if (window.innerWidth >= 900) {
+    $("sidebar").style.display = "";
+    loadHistoryList();
+  }
+  $("hist-delete-all").addEventListener("click", async () => {
+    if (!confirm("Delete ALL saved debates in this folder? This cannot be undone.")) return;
+    await fetch("/api/history/delete", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ all: true }) });
+    loadHistoryList();
+  });
 
   $("start").addEventListener("click", async () => {
     $("start-error").textContent = "";
@@ -1514,6 +2217,19 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
                 [sides.responder]: modelOf("responder") },
       efforts: { [sides.starter]: $("starter-effort").value,
                  [sides.responder]: $("responder-effort").value },
+      format: $("format").value,
+      personas: { [sides.starter]: personaOf("starter-persona"),
+                  [sides.responder]: personaOf("responder-persona") },
+      verdict: $("verdict").checked,
+      verdictAgent: $("verdict-judge-select").value || remaining(),
+      secondReviewer: realExtra === "tribunal"
+        ? ($("judge").value || remaining()) : "",
+      rebuttal: realExtra === "rebuttal",
+      judgePersona: personaOf("judge-persona"),
+      cast: $("cast").value === "__custom__"
+        ? $("cast-custom").value.split(",").map((s) => s.trim()).filter(Boolean)
+        : $("cast").value,
+      secondOpinion: $("second-opinion").checked,
     };
     const res = await fetch("/api/start", { method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1524,6 +2240,8 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
       return;
     }
     showSetup = false;
+    stickToBottom = true;
+    lastKey = "";
     poll();
   });
 
@@ -1548,12 +2266,72 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
 """
 
 
+def list_history(directory: Path) -> list[dict]:
+    items = []
+    paths = [p for p in directory.glob("debate-*.md") if HISTORY_FILE_RE.match(p.name)]
+    for path in sorted(paths, key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            sections = parse_report_sections(path)
+        except (DebateError, OSError):
+            continue
+        turns = sum(1 for t in sections if TURN_HEADING_RE.match(t))
+        stages = sum(
+            1 for t in sections
+            if " — " in t and not TURN_HEADING_RE.match(t)
+        )
+        items.append({
+            "file": path.name,
+            "mode": path.name.split("-")[1],
+            "task": sections.get("Task", "").strip()[:160],
+            "modified": datetime.fromtimestamp(
+                path.stat().st_mtime
+            ).strftime("%Y-%m-%d %H:%M"),
+            "entries": turns + stages,
+        })
+    return items
+
+
+def load_history_entries(path: Path) -> dict:
+    """Parse a saved report into renderable transcript entries."""
+    sections = parse_report_sections(path)
+    entries: list[dict] = []
+    turn_no = 0
+    starter = None
+    for title, body in sections.items():
+        if title in ("Task", "Execution") or not body:
+            continue
+        match = TURN_HEADING_RE.match(title)
+        if match:
+            turn_no += 1
+            speaker = match.group(1).lower()
+            if starter is None:
+                starter = speaker
+            entries.append({
+                "kind": "turn", "speaker": speaker, "text": body,
+                "turn": turn_no, "pass": bool(PASS_RE.match(body)),
+            })
+        elif NOTE_HEADING_RE.match(title):
+            entries.append({"kind": "note", "speaker": "you", "text": body})
+        elif " — " in title:
+            stage_title, _, agent = title.rpartition(" — ")
+            entries.append({
+                "kind": "stage", "title": stage_title,
+                "speaker": agent.strip().lower(), "text": body,
+            })
+    return {
+        "task": sections.get("Task", "").strip(),
+        "starter": starter,
+        "entries": entries,
+    }
+
+
 class ChatRoom:
     """Shared state between the HTTP handler and the conversation worker."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.thread: threading.Thread | None = None
+        self.last_config: dict | None = None
         self._reset_locked()
 
     def _reset_locked(self) -> None:
@@ -1591,9 +2369,13 @@ class ChatRoom:
 
 def chat_worker(room: ChatRoom, config: dict) -> None:
     try:
-        participants = tuple(
-            agent for agent in (config["starter"], config.get("responder")) if agent
-        )
+        participants = tuple(dict.fromkeys(
+            [a for a in (config["starter"], config.get("responder")) if a]
+            + [a for a in (config.get("second_reviewer"),
+                           config.get("verdict_agent")) if a]
+            + ([default_partner(config["starter"])]
+               if config.get("second_opinion") else [])
+        ))
         ensure_commands_exist(participants)
         ensure_no_usage_based_environment()
         if "codex" in participants:
@@ -1619,8 +2401,11 @@ def _real_debate_worker(room: ChatRoom, config: dict) -> None:
     task = config["task"]
     primary = config["starter"]
     reviewer = config["responder"]
+    second_reviewer = config.get("second_reviewer") or None
+    rebuttal = bool(config.get("rebuttal"))
     options = config["options"]
     output = Path(config["output"])
+    total = 4 if second_reviewer else (5 if rebuttal else 3)
 
     stages_done: list[tuple[str, str, str]] = []
 
@@ -1636,8 +2421,12 @@ def _real_debate_worker(room: ChatRoom, config: dict) -> None:
                 ],
                 auth_summary=(
                     f"Mode: real (chat room); primary: {primary}; "
-                    f"reviewer: {reviewer}; status: {status}. Both agents run "
-                    "without tools in an isolated temporary directory."
+                    f"reviewer: {reviewer}"
+                    + (f"; second reviewer: {second_reviewer}"
+                       if second_reviewer else "")
+                    + ("; rebuttal exchange" if rebuttal else "")
+                    + f"; status: {status}. Agents run without tools in an "
+                    "isolated temporary directory."
                 ),
             )
 
@@ -1646,17 +2435,50 @@ def _real_debate_worker(room: ChatRoom, config: dict) -> None:
         yield STAGE_CRITIQUE, reviewer, lambda: critique_prompt(
             task, stages_done[0][2], primary
         )
-        yield STAGE_FINAL, primary, lambda: final_prompt(
-            task, stages_done[0][2], stages_done[1][2], primary, reviewer
-        )
+        if second_reviewer:
+            yield STAGE_SECOND_CRITIQUE, second_reviewer, lambda: critique_prompt(
+                task, stages_done[0][2], primary,
+                persona=config.get("judge_persona"),
+            )
+            yield STAGE_FINAL, primary, lambda: final_prompt(
+                task, stages_done[0][2], stages_done[1][2], primary, reviewer,
+                extra_sections=(
+                    f"\n{second_reviewer.upper()} SECOND INDEPENDENT REVIEW\n"
+                    f"{stages_done[2][2]}\n"
+                ),
+            )
+        elif rebuttal:
+            yield STAGE_REBUTTAL, primary, lambda: rebuttal_prompt(
+                task, stages_done[0][2], stages_done[1][2], primary, reviewer
+            )
+            yield STAGE_UPDATED_CRITIQUE, reviewer, lambda: updated_critique_prompt(
+                task, stages_done[0][2], stages_done[1][2],
+                stages_done[2][2], primary,
+            )
+            yield STAGE_FINAL, primary, lambda: final_prompt(
+                task, stages_done[0][2], stages_done[1][2], primary, reviewer,
+                extra_sections=(
+                    f"\nYOUR REBUTTAL\n{stages_done[2][2]}\n"
+                    f"\n{reviewer.upper()} UPDATED REVIEW\n{stages_done[3][2]}\n"
+                ),
+            )
+        else:
+            yield STAGE_FINAL, primary, lambda: final_prompt(
+                task, stages_done[0][2], stages_done[1][2], primary, reviewer
+            )
 
+    scored_stages = (STAGE_CRITIQUE, STAGE_SECOND_CRITIQUE, STAGE_UPDATED_CRITIQUE)
     stopped = False
     with tempfile.TemporaryDirectory(prefix="debate-room-") as tmp:
         work_dir = Path(tmp)
-        if options[reviewer]["model"]:
-            with room.lock:
-                room.current_speaker = reviewer
-            run_agent(reviewer, "Reply with the single word OK.", work_dir, options)
+        for probe_agent in (reviewer, second_reviewer):
+            if probe_agent and probe_agent != primary and options[probe_agent]["model"]:
+                with room.lock:
+                    room.current_speaker = probe_agent
+                run_agent(
+                    probe_agent, "Reply with the single word OK.",
+                    work_dir, options,
+                )
 
         for index, (title, agent, make_prompt) in enumerate(stage_plan(), start=1):
             with room.lock:
@@ -1668,7 +2490,7 @@ def _real_debate_worker(room: ChatRoom, config: dict) -> None:
             stages_done.append((title, agent, body))
 
             score = None
-            if title == STAGE_CRITIQUE:
+            if title in scored_stages:
                 match = re.search(
                     r"Agreement Score.{0,80}?(\d{1,2})\s*/\s*10", body, re.S
                 )
@@ -1677,17 +2499,17 @@ def _real_debate_worker(room: ChatRoom, config: dict) -> None:
             with room.lock:
                 room.transcript.append(
                     {"kind": "stage", "title": title, "speaker": agent,
-                     "text": body, "stage": index, "total": 3}
+                     "text": body, "stage": index, "total": total}
                 )
                 if score is not None:
                     room.agreement[agent] = score
                 room.current_speaker = None
-            checkpoint(f"{title} complete ({index}/3)")
+            checkpoint(f"{title} complete ({index}/{total})")
 
     with room.lock:
         room.status = "stopped" if stopped else "done"
         room.current_speaker = None
-    checkpoint("ended by user" if stopped else "complete (3/3)")
+    checkpoint("ended by user" if stopped else f"complete ({total}/{total})")
 
 
 def _simulate_worker(room: ChatRoom, config: dict) -> None:
@@ -1695,30 +2517,49 @@ def _simulate_worker(room: ChatRoom, config: dict) -> None:
     agent = config["starter"]
     options = config["options"]
     output = Path(config["output"])
+    cast = tuple(config.get("cast") or CAST_PRESETS["classic"])
+    second_opinion = bool(config.get("second_opinion"))
+    total = 2 if second_opinion else 1
 
+    runs = [(agent, "Simulated Debate")]
+    if second_opinion:
+        runs.append((default_partner(agent), "Second Opinion"))
+
+    sections: list[tuple[str, str]] = []
     with tempfile.TemporaryDirectory(prefix="debate-room-") as tmp:
-        with room.lock:
-            room.current_speaker = agent
-        body = run_agent(agent, simulation_prompt(task), Path(tmp), options)
+        work_dir = Path(tmp)
+        for index, (who, title) in enumerate(runs, start=1):
+            with room.lock:
+                if room.stop_requested:
+                    break
+                room.current_speaker = who
+            body = run_agent(who, simulation_prompt(task, cast), work_dir, options)
+            sections.append((f"{title} — {who.title()}", body))
+            with room.lock:
+                room.transcript.append(
+                    {"kind": "stage", "title": title, "speaker": who,
+                     "text": body, "stage": index, "total": total}
+                )
+                room.current_speaker = None
 
-    with room.lock:
-        room.transcript.append(
-            {"kind": "stage", "title": "Simulated Debate", "speaker": agent,
-             "text": body, "stage": 1, "total": 1}
+    if sections:
+        save_report(
+            output,
+            mode="simulate",
+            task=task,
+            sections=sections,
+            auth_summary=(
+                f"Mode: simulated (chat room); calls: {len(sections)}; "
+                f"agent: {agent}"
+                + (f"; second opinion: {default_partner(agent)}"
+                   if second_opinion else "")
+                + f"; cast: {', '.join(cast)}. Agents ran without tools in an "
+                "isolated temporary directory."
+            ),
         )
-        room.current_speaker = None
-    save_report(
-        output,
-        mode="simulate",
-        task=task,
-        sections=[(f"Simulated Debate — {agent.title()}", body)],
-        auth_summary=(
-            f"Mode: simulated (chat room); calls: 1; agent: {agent}. "
-            "The agent ran without tools in an isolated temporary directory."
-        ),
-    )
     with room.lock:
         room.status = "done"
+        room.current_speaker = None
 
 
 def _conversation_worker(room: ChatRoom, config: dict) -> None:
@@ -1729,7 +2570,9 @@ def _conversation_worker(room: ChatRoom, config: dict) -> None:
     options = config["options"]
     output = Path(config["output"])
 
-    transcript_tuples: list[tuple[str, str | None, str]] = []
+    transcript_tuples: list[tuple[str, str | None, str]] = list(
+        config.get("resume_transcript") or []
+    )
 
     def conversation_sections() -> list[tuple[str, str]]:
         sections = []
@@ -1738,6 +2581,8 @@ def _conversation_worker(room: ChatRoom, config: dict) -> None:
             if kind == "turn":
                 turn_no += 1
                 sections.append((f"Turn {turn_no} — {str(who).title()}", text))
+            elif kind == "verdict":
+                sections.append((f"{STAGE_VERDICT} — {str(who).title()}", text))
             else:
                 sections.append((f"Human Note after Turn {turn_no}", text))
         return sections
@@ -1760,9 +2605,14 @@ def _conversation_worker(room: ChatRoom, config: dict) -> None:
         stopped = False
         both_passed = False
         prev_pass = False
+        done = 0
+        for kind, _, text in transcript_tuples:
+            if kind == "turn":
+                done += 1
+                prev_pass = bool(PASS_RE.match(text))
         with tempfile.TemporaryDirectory(prefix="debate-room-") as tmp:
             work_dir = Path(tmp)
-            for turn_no in range(1, total_turns + 1):
+            for turn_no in range(done + 1, total_turns + 1):
                 with room.lock:
                     if room.stop_requested:
                         stopped = True
@@ -1786,6 +2636,9 @@ def _conversation_worker(room: ChatRoom, config: dict) -> None:
                         task, transcript_tuples, speaker, listener,
                         turn_no, total_turns, turn_no > total_turns - 2,
                         max_words=config["max_words"],
+                        persona=(config.get("personas") or {}).get(speaker),
+                        fmt=config.get("format", "free"),
+                        is_starter=speaker == starter,
                     ),
                     work_dir,
                     options,
@@ -1810,15 +2663,41 @@ def _conversation_worker(room: ChatRoom, config: dict) -> None:
                     break
                 prev_pass = is_pass
 
+            verdict_agent = config.get("verdict_agent")
+            if (verdict_agent and not stopped
+                    and any(k == "turn" for k, _, _ in transcript_tuples)):
+                with room.lock:
+                    room.current_speaker = verdict_agent
+                ruling = run_agent(
+                    verdict_agent,
+                    verdict_prompt(
+                        task, transcript_tuples, verdict_agent,
+                        starter, responder,
+                        persona=config.get("judge_persona"),
+                    ),
+                    work_dir,
+                    options,
+                )
+                transcript_tuples.append(("verdict", verdict_agent, ruling))
+                with room.lock:
+                    room.transcript.append(
+                        {"kind": "stage", "title": STAGE_VERDICT,
+                         "speaker": verdict_agent, "text": ruling}
+                    )
+                    room.current_speaker = None
+
         with room.lock:
             room.status = "stopped" if stopped else "done"
             room.current_speaker = None
         if stopped:
             checkpoint("ended by user")
         elif both_passed:
-            checkpoint("ended early — both agents passed")
+            checkpoint("ended early — both agents passed; verdict delivered"
+                       if config.get("verdict_agent") else
+                       "ended early — both agents passed")
         else:
-            checkpoint("complete")
+            checkpoint("complete; verdict delivered"
+                       if config.get("verdict_agent") else "complete")
     except Exception as exc:  # surface everything to the page
         with room.lock:
             room.status = "error"
@@ -1858,6 +2737,22 @@ class ChatRoomHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif self.path == "/api/state":
             self._send_json(self.room.snapshot())
+        elif self.path == "/api/history":
+            self._send_json({"items": list_history(Path.cwd())})
+        elif self.path.startswith("/api/history/item"):
+            query = parse_qs(urlparse(self.path).query)
+            name = (query.get("file") or [""])[0]
+            if not HISTORY_FILE_RE.match(name):
+                self._send_json({"error": "unknown history file"}, 400)
+                return
+            path = Path.cwd() / name
+            if not path.is_file():
+                self._send_json({"error": "history file not found"}, 404)
+                return
+            payload = load_history_entries(path)
+            payload["file"] = name
+            payload["mode"] = name.split("-")[1]
+            self._send_json(payload)
         else:
             self._send_json({"error": "not found"}, 404)
 
@@ -1885,8 +2780,114 @@ class ChatRoomHandler(BaseHTTPRequestHandler):
             with self.room.lock:
                 self.room.stop_requested = True
             self._send_json({"ok": True})
+        elif self.path == "/api/continue":
+            self._handle_continue(payload)
+        elif self.path == "/api/history/delete":
+            self._handle_history_delete(payload)
         else:
             self._send_json({"error": "not found"}, 404)
+
+    def _handle_continue(self, payload: dict) -> None:
+        note = str(payload.get("note", "") or "").strip()
+        try:
+            extra_rounds = int(payload.get("rounds", 1))
+        except (TypeError, ValueError):
+            extra_rounds = 0
+        if extra_rounds < 1:
+            self._send_json({"error": "rounds must be at least 1"}, 400)
+            return
+
+        with self.room.lock:
+            if (self.room.status not in ("done", "stopped")
+                    or self.room.mode != "converse"
+                    or not self.room.last_config):
+                self._send_json(
+                    {"error": "only a finished conversation can be continued"},
+                    409,
+                )
+                return
+            turns_done = sum(
+                1 for m in self.room.transcript if m.get("kind") == "turn"
+            )
+            if turns_done == 0:
+                self._send_json({"error": "no turns to continue from"}, 409)
+                return
+            new_total = ((turns_done + extra_rounds * 2 + 1) // 2) * 2
+            if new_total > MAX_CONVERSE_ROUNDS * 2:
+                self._send_json(
+                    {"error": "cap is "
+                     f"{MAX_CONVERSE_ROUNDS * 2} turns per conversation"},
+                    400,
+                )
+                return
+
+            # Reopening the discussion invalidates an earlier verdict; a fresh
+            # one is delivered at the new end if a verdict was requested.
+            self.room.transcript = [
+                m for m in self.room.transcript
+                if not (m.get("kind") == "stage"
+                        and m.get("title") == STAGE_VERDICT)
+            ]
+            resume_tuples: list[tuple[str, str | None, str]] = []
+            for m in self.room.transcript:
+                if m["kind"] == "turn":
+                    resume_tuples.append(("turn", m["speaker"], m["text"]))
+                elif m["kind"] == "note":
+                    resume_tuples.append(("note", None, m["text"]))
+
+            config = dict(self.room.last_config)
+            config["rounds"] = new_total // 2
+            config["resume_transcript"] = resume_tuples
+            self.room.last_config = config
+            self.room.status = "running"
+            self.room.stop_requested = False
+            self.room.error = None
+            self.room.total_turns = new_total + (
+                1 if config.get("verdict_agent") else 0
+            )
+            if note:
+                self.room.pending_notes.append(note)
+
+        thread = threading.Thread(
+            target=chat_worker, args=(self.room, config), daemon=True
+        )
+        self.room.thread = thread
+        thread.start()
+        self._send_json({"ok": True})
+
+    def _handle_history_delete(self, payload: dict) -> None:
+        with self.room.lock:
+            active = Path(self.room.output).name if self.room.output else ""
+            running = self.room.status == "running"
+
+        if payload.get("all"):
+            deleted = 0
+            for item in list_history(Path.cwd()):
+                if running and item["file"] == active:
+                    continue
+                try:
+                    (Path.cwd() / item["file"]).unlink()
+                    deleted += 1
+                except OSError:
+                    pass
+            self._send_json({"ok": True, "deleted": deleted})
+            return
+
+        name = str(payload.get("file", ""))
+        if not HISTORY_FILE_RE.match(name):
+            self._send_json({"error": "unknown history file"}, 400)
+            return
+        if running and name == active:
+            self._send_json(
+                {"error": "that conversation is still running"}, 409
+            )
+            return
+        path = Path.cwd() / name
+        if not path.is_file():
+            self._send_json({"error": "history file not found"}, 404)
+            return
+        path.unlink()
+        self._send_json({"ok": True, "deleted": 1})
 
     def _handle_start(self, payload: dict) -> None:
         task = str(payload.get("task", "")).strip()
@@ -1934,6 +2935,64 @@ class ChatRoomHandler(BaseHTTPRequestHandler):
                     400,
                 )
                 return
+        fmt = str(payload.get("format", "free"))
+        personas = {
+            str(k): str(v).strip()
+            for k, v in (payload.get("personas") or {}).items()
+            if str(v).strip()
+        }
+        verdict_agent = ""
+        second_reviewer = str(payload.get("secondReviewer", "") or "")
+        rebuttal = bool(payload.get("rebuttal"))
+        second_opinion = bool(payload.get("secondOpinion"))
+        cast = CAST_PRESETS["classic"]
+
+        if mode == "converse":
+            if fmt not in FORMAT_CHOICES:
+                self._send_json({"error": "unknown format"}, 400)
+                return
+            if payload.get("verdict"):
+                verdict_agent = (
+                    str(payload.get("verdictAgent", "") or "")
+                    or remaining_agent(starter, responder)
+                )
+                if verdict_agent not in AGENT_NAMES:
+                    self._send_json({"error": "unknown verdict agent"}, 400)
+                    return
+        if mode == "real":
+            if second_reviewer and rebuttal:
+                self._send_json(
+                    {"error": "choose tribunal or rebuttal, not both"}, 400
+                )
+                return
+            if second_reviewer and (
+                second_reviewer not in AGENT_NAMES or second_reviewer == starter
+            ):
+                self._send_json(
+                    {"error": "second reviewer cannot be the primary"}, 400
+                )
+                return
+        else:
+            second_reviewer = ""
+            rebuttal = False
+        if mode == "simulate":
+            cast_raw = payload.get("cast") or "classic"
+            if isinstance(cast_raw, list):
+                roles = tuple(str(r).strip() for r in cast_raw if str(r).strip())
+                if len(roles) != 3:
+                    self._send_json(
+                        {"error": "cast needs exactly three roles"}, 400
+                    )
+                    return
+                cast = roles
+            elif cast_raw in CAST_PRESETS:
+                cast = CAST_PRESETS[cast_raw]
+            else:
+                self._send_json({"error": "unknown cast"}, 400)
+                return
+        else:
+            second_opinion = False
+
         effort_levels = {
             "codex": CODEX_EFFORT_LEVELS, "claude": CLAUDE_EFFORT_LEVELS, "grok": (),
         }
@@ -1946,7 +3005,12 @@ class ChatRoomHandler(BaseHTTPRequestHandler):
                 return
             options[agent] = {"model": model, "effort": effort}
 
-        total_turns = {"converse": rounds * 2, "real": 3, "simulate": 1}[mode]
+        if mode == "converse":
+            total_turns = rounds * 2 + (1 if verdict_agent else 0)
+        elif mode == "real":
+            total_turns = 4 if second_reviewer else (5 if rebuttal else 3)
+        else:
+            total_turns = 2 if second_opinion else 1
         with self.room.lock:
             if self.room.status == "running":
                 self._send_json({"error": "a conversation is already running"}, 409)
@@ -1964,8 +3028,14 @@ class ChatRoomHandler(BaseHTTPRequestHandler):
         config = {
             "task": task, "mode": mode, "starter": starter, "responder": responder,
             "rounds": rounds, "options": options, "output": output,
-            "max_words": max_words,
+            "max_words": max_words, "format": fmt, "personas": personas,
+            "verdict_agent": verdict_agent or None,
+            "second_reviewer": second_reviewer or None, "rebuttal": rebuttal,
+            "cast": list(cast), "second_opinion": second_opinion,
+            "judge_persona": str(payload.get("judgePersona", "") or "").strip()
+            or None,
         }
+        self.room.last_config = config
         thread = threading.Thread(
             target=chat_worker, args=(self.room, config), daemon=True
         )
@@ -2067,6 +3137,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Agent that critiques. Default: claude, or codex when Claude is primary.",
     )
     real.add_argument(
+        "--second-reviewer",
+        choices=AGENT_NAMES,
+        help="Tribunal mode: a second independent critique before the final "
+        "decision (adds 1 call). Not combinable with --rebuttal; not resumable.",
+    )
+    real.add_argument(
+        "--rebuttal",
+        action="store_true",
+        help="Add a rebuttal exchange: primary rebuts the critique, reviewer "
+        "updates it, then the final decision (adds 2 calls). Not resumable.",
+    )
+    real.add_argument(
+        "--judge-persona",
+        help="Optional persona for the tribunal's second reviewer.",
+    )
+    real.add_argument(
         "--output",
         help="Output Markdown path. Default: timestamped file in current folder.",
     )
@@ -2124,6 +3210,39 @@ def build_parser() -> argparse.ArgumentParser:
         "(Enter to continue, q to end the conversation early).",
     )
     converse.add_argument(
+        "--format",
+        choices=FORMAT_CHOICES,
+        default="free",
+        help="Conversation format: free (default), oxford (openings → "
+        "rebuttals → closings), socratic (responder only asks questions), "
+        "steelman (sides swap positions halfway).",
+    )
+    converse.add_argument(
+        "--starter-persona",
+        help="Optional persona for the starter (e.g. 'ruthless pragmatist').",
+    )
+    converse.add_argument(
+        "--responder-persona",
+        help="Optional persona for the responder.",
+    )
+    converse.add_argument(
+        "--verdict",
+        action="store_true",
+        help="After the last turn, the non-participating agent reads the "
+        "transcript and delivers a ruling (adds 1 call).",
+    )
+    converse.add_argument(
+        "--verdict-agent",
+        choices=AGENT_NAMES,
+        help="Agent that delivers the verdict. Default: the agent not in the "
+        "conversation. The same vendor as a participant is allowed — every "
+        "call is an independent session.",
+    )
+    converse.add_argument(
+        "--judge-persona",
+        help="Optional persona for the verdict judge.",
+    )
+    converse.add_argument(
         "--output",
         help="Output Markdown path. Default: timestamped file in current folder.",
     )
@@ -2152,6 +3271,24 @@ def build_parser() -> argparse.ArgumentParser:
         choices=AGENT_NAMES,
         default="codex",
         help="Agent used for the simulation. Default: codex.",
+    )
+    simulate.add_argument(
+        "--cast",
+        choices=tuple(CAST_PRESETS),
+        default="classic",
+        help="Simulated cast: classic (Advocate/Skeptic/Moderator), product "
+        "(PM/Staff Engineer/CFO), redteam (Red Team/Blue Team/Judge).",
+    )
+    simulate.add_argument(
+        "--cast-roles",
+        help='Custom cast as three comma-separated roles, e.g. '
+        '"Founder,Investor,Customer". Overrides --cast.',
+    )
+    simulate.add_argument(
+        "--second-opinion",
+        action="store_true",
+        help="Run the same simulation on the other vendor too and include "
+        "both results (adds 1 call).",
     )
     simulate.add_argument(
         "--output",
@@ -2248,6 +3385,28 @@ def main() -> int:
                 f"{lead} cannot debate with itself in this mode."
             )
 
+        verdict_agent = None
+        if args.mode == "converse" and args.verdict:
+            verdict_agent = args.verdict_agent or remaining_agent(lead, partner)
+        if args.mode == "real":
+            if args.second_reviewer and args.rebuttal:
+                raise DebateError(
+                    "Choose either --second-reviewer or --rebuttal, not both."
+                )
+            if (args.second_reviewer or args.rebuttal) and getattr(
+                args, "resume_from", None
+            ):
+                raise DebateError(
+                    "Extended debates (tribunal/rebuttal) are not resumable."
+                )
+            if args.second_reviewer and args.second_reviewer == lead:
+                raise DebateError(
+                    "--second-reviewer cannot be the primary — an agent "
+                    "reviewing its own proposal defeats the tribunal. The "
+                    "reviewer's vendor is allowed: calls are independent "
+                    "sessions."
+                )
+
         if resumed_stages.get(STAGE_FINAL):
             print(f"Nothing to do: {output} already contains a final decision.")
             return 0
@@ -2272,7 +3431,16 @@ def main() -> int:
                 )
                 return 0
 
-        participants = (lead,) + ((partner,) if partner else ())
+        extras = []
+        if args.mode == "real" and args.second_reviewer:
+            extras.append(args.second_reviewer)
+        if verdict_agent:
+            extras.append(verdict_agent)
+        if args.mode == "simulate" and args.second_opinion:
+            extras.append(default_partner(lead))
+        participants = tuple(
+            dict.fromkeys([lead] + ([partner] if partner else []) + extras)
+        )
         ensure_commands_exist(participants)
         ensure_no_usage_based_environment()
 
@@ -2307,6 +3475,10 @@ def main() -> int:
                 responder = partner
                 total_turns = args.rounds * 2
                 transcript = list(resumed_transcript)
+                personas = {
+                    starter: args.starter_persona,
+                    responder: args.responder_persona,
+                }
 
                 agreement: dict[str, int] = {}
                 prev_pass = False
@@ -2338,6 +3510,8 @@ def main() -> int:
                         if kind == "turn":
                             turn_no += 1
                             sections.append((f"Turn {turn_no} — {str(who).title()}", text))
+                        elif kind == "verdict":
+                            sections.append((f"{STAGE_VERDICT} — {str(who).title()}", text))
                         else:
                             sections.append((f"Human Note after Turn {turn_no}", text))
                     return sections
@@ -2389,6 +3563,7 @@ def main() -> int:
                             ) from probe_exc
 
                     ended_early = False
+                    user_quit = False
                     for turn_no in range(done + 1, total_turns + 1):
                         speaker = speaker_for(turn_no)
                         listener = responder if speaker == starter else starter
@@ -2400,6 +3575,9 @@ def main() -> int:
                                 task, transcript, speaker, listener,
                                 turn_no, total_turns, final_round,
                                 max_words=args.max_words,
+                                persona=personas.get(speaker),
+                                fmt=args.format,
+                                is_starter=speaker == starter,
                             ),
                             work_dir,
                             options,
@@ -2437,6 +3615,7 @@ def main() -> int:
                             ).strip()
                             if note.lower() == "q":
                                 ended_early = True
+                                user_quit = True
                                 checkpoint_conversation(
                                     f"ended by user after turn {turn_no}"
                                 )
@@ -2449,6 +3628,20 @@ def main() -> int:
 
                     if not ended_early:
                         checkpoint_conversation("complete")
+                    if verdict_agent and not user_quit and turns_completed() > 0:
+                        print(f"\n─── {verdict_agent.title()} — moderator verdict ───")
+                        ruling = run_agent(
+                            verdict_agent,
+                            verdict_prompt(
+                                task, transcript, verdict_agent, starter, responder,
+                                persona=args.judge_persona,
+                            ),
+                            work_dir,
+                            options,
+                        )
+                        print(ruling)
+                        transcript.append(("verdict", verdict_agent, ruling))
+                        checkpoint_conversation("complete; verdict delivered")
                     if agreement:
                         print(
                             "\nAgreement — "
@@ -2463,6 +3656,115 @@ def main() -> int:
                             f"{exc}\n"
                             f"Partial conversation was saved to: {output}\n"
                             f'Resume with: python debate_room.py converse --resume-from "{output}"'
+                        ) from exc
+                    raise
+            elif args.mode == "real" and (args.second_reviewer or args.rebuttal):
+                primary = lead
+                reviewer = partner
+                second_reviewer = args.second_reviewer
+                stages_done: list[tuple[str, str, str]] = []
+                flavor = "tribunal" if second_reviewer else "rebuttal"
+                total_stages = 4 if second_reviewer else 5
+
+                def checkpoint_extended(status: str) -> None:
+                    save_report(
+                        output,
+                        mode="real",
+                        task=task,
+                        sections=[
+                            (f"{t} — {a.title()}", b) for t, a, b in stages_done
+                        ],
+                        auth_summary=(
+                            f"Mode: real ({flavor}); primary: {primary}; "
+                            f"reviewer: {reviewer}"
+                            + (f"; second reviewer: {second_reviewer}"
+                               if second_reviewer else "")
+                            + f"; status: {status}. Extended debates are not "
+                            "resumable. Agents run without tools in an "
+                            "isolated temporary directory."
+                        ),
+                    )
+
+                def stage_plan():
+                    yield STAGE_PROPOSAL, primary, lambda: proposal_prompt(task)
+                    yield STAGE_CRITIQUE, reviewer, lambda: critique_prompt(
+                        task, stages_done[0][2], primary
+                    )
+                    if second_reviewer:
+                        yield (
+                            STAGE_SECOND_CRITIQUE,
+                            second_reviewer,
+                            lambda: critique_prompt(
+                                task, stages_done[0][2], primary,
+                                persona=args.judge_persona,
+                            ),
+                        )
+                        yield STAGE_FINAL, primary, lambda: final_prompt(
+                            task, stages_done[0][2], stages_done[1][2],
+                            primary, reviewer,
+                            extra_sections=(
+                                f"\n{second_reviewer.upper()} SECOND INDEPENDENT "
+                                f"REVIEW\n{stages_done[2][2]}\n"
+                            ),
+                        )
+                    else:
+                        yield STAGE_REBUTTAL, primary, lambda: rebuttal_prompt(
+                            task, stages_done[0][2], stages_done[1][2],
+                            primary, reviewer,
+                        )
+                        yield (
+                            STAGE_UPDATED_CRITIQUE,
+                            reviewer,
+                            lambda: updated_critique_prompt(
+                                task, stages_done[0][2], stages_done[1][2],
+                                stages_done[2][2], primary,
+                            ),
+                        )
+                        yield STAGE_FINAL, primary, lambda: final_prompt(
+                            task, stages_done[0][2], stages_done[1][2],
+                            primary, reviewer,
+                            extra_sections=(
+                                f"\nYOUR REBUTTAL\n{stages_done[2][2]}\n"
+                                f"\n{reviewer.upper()} UPDATED REVIEW\n"
+                                f"{stages_done[3][2]}\n"
+                            ),
+                        )
+
+                try:
+                    validated = {primary}
+                    for agent_name in (reviewer, second_reviewer):
+                        if not agent_name or agent_name in validated:
+                            continue
+                        validated.add(agent_name)
+                        if not options[agent_name]["model"]:
+                            continue
+                        print(
+                            f"Preflight: verifying the {agent_name.title()} model "
+                            f"{options[agent_name]['model']!r} with a minimal call..."
+                        )
+                        run_agent(
+                            agent_name, "Reply with the single word OK.",
+                            work_dir, options,
+                        )
+
+                    for stage_no, (title, agent_name, make_prompt) in enumerate(
+                        stage_plan(), start=1
+                    ):
+                        print(
+                            f"[{stage_no}/{total_stages}] "
+                            f"{agent_name.title()} — {title}..."
+                        )
+                        body = run_agent(agent_name, make_prompt(), work_dir, options)
+                        stages_done.append((title, agent_name, body))
+                        checkpoint_extended(
+                            f"{title} complete ({stage_no}/{total_stages})"
+                        )
+                    checkpoint_extended(f"complete ({total_stages}/{total_stages})")
+                except DebateError as exc:
+                    if stages_done:
+                        raise DebateError(
+                            f"{exc}\nPartial report saved to: {output} "
+                            "(extended debates are not resumable)."
                         ) from exc
                     raise
             elif args.mode == "real":
@@ -2570,17 +3872,38 @@ def main() -> int:
                     raise
             else:
                 agent = args.agent
-                print(f"[1/1] {agent.title()} is running the simulated debate...")
-                result = run_agent(agent, simulation_prompt(task), work_dir, options)
+                cast = resolve_cast(args)
+                total_calls = 2 if args.second_opinion else 1
+                print(
+                    f"[1/{total_calls}] {agent.title()} is running the "
+                    "simulated debate..."
+                )
+                result = run_agent(
+                    agent, simulation_prompt(task, cast), work_dir, options
+                )
+                sections = [(f"Simulated Debate — {agent.title()}", result)]
+
+                if args.second_opinion:
+                    partner2 = default_partner(agent)
+                    print(
+                        f"[2/2] {partner2.title()} is giving a second opinion..."
+                    )
+                    second = run_agent(
+                        partner2, simulation_prompt(task, cast), work_dir, options
+                    )
+                    sections.append((f"Second Opinion — {partner2.title()}", second))
 
                 save_report(
                     output,
                     mode="simulate",
                     task=task,
-                    sections=[(f"Simulated Debate — {agent.title()}", result)],
+                    sections=sections,
                     auth_summary=(
-                        f"Mode: simulated; calls: 1; agent: {agent}. "
-                        "The agent ran without tools in an isolated temporary directory."
+                        f"Mode: simulated; calls: {total_calls}; agent: {agent}"
+                        + (f"; second opinion: {default_partner(agent)}"
+                           if args.second_opinion else "")
+                        + f"; cast: {', '.join(cast)}. Agents ran without tools "
+                        "in an isolated temporary directory."
                     ),
                 )
 

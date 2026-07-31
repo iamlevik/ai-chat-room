@@ -165,6 +165,58 @@ check("simulate returns one stage",
 check("unknown mode rejected", post("/api/start", {"task": "T",
     "mode": "bogus", "starter": "codex"})[0] == 400)
 
+# Spice over HTTP: conversation verdict and tribunal debate.
+def spice_http_fake(agent, prompt, work_dir, options):
+    time.sleep(0.05)
+    if "impartial moderator" in prompt:
+        return "## Ruling\nClaude edges it."
+    if "critical reviewer" in prompt:
+        return "## Agreement Score\n7/10 ok"
+    return "hello\nAgreement: 6/10"
+
+dr.run_agent = spice_http_fake
+status, body = post("/api/start", {"task": "V?", "starter": "codex",
+    "responder": "claude", "rounds": 1, "verdict": True})
+check("verdict conversation starts", status == 200, str(body))
+state = wait_status(("done", "error"))
+vstages = [m for m in state["transcript"] if m["kind"] == "stage"]
+check("verdict stage appended by third agent",
+      state["status"] == "done" and len(vstages) == 1
+      and vstages[0]["title"] == "Moderator Verdict"
+      and vstages[0]["speaker"] == "grok", str(vstages))
+check("verdict in report",
+      "Moderator Verdict — Grok" in Path(state["output"]).read_text())
+
+http_prompts = []
+_prev_spice = spice_http_fake
+def spice_http_recording(agent, prompt, work_dir, options):
+    http_prompts.append(prompt)
+    return _prev_spice(agent, prompt, work_dir, options)
+dr.run_agent = spice_http_recording
+
+status, body = post("/api/start", {"task": "T?", "mode": "real",
+    "starter": "codex", "responder": "claude", "secondReviewer": "claude",
+    "judgePersona": "stern judge"})
+check("tribunal starts over HTTP", status == 200, str(body))
+state = wait_status(("done", "error"))
+tstages = [m for m in state["transcript"] if m["kind"] == "stage"]
+check("tribunal runs four stages",
+      state["status"] == "done" and len(tstages) == 4
+      and tstages[2]["title"] == "Second Critical Review",
+      f"{state['status']} {[s.get('title') for s in tstages]}")
+check("same-vendor judge accepted over HTTP",
+      tstages[2]["speaker"] == "claude", str(tstages[2].get("speaker")))
+check("judge persona reaches the judge prompt over HTTP",
+      any("stern judge" in pr for pr in http_prompts), str(len(http_prompts)))
+check("primary as judge rejected over HTTP", post("/api/start", {"task": "T",
+    "mode": "real", "starter": "codex", "responder": "claude",
+    "secondReviewer": "codex"})[0] == 400)
+check("tribunal+rebuttal rejected over HTTP", post("/api/start", {"task": "T",
+    "mode": "real", "starter": "codex", "responder": "claude",
+    "secondReviewer": "grok", "rebuttal": True})[0] == 400)
+check("bad cast rejected over HTTP", post("/api/start", {"task": "T",
+    "mode": "simulate", "starter": "codex", "cast": ["A", "B"]})[0] == 400)
+
 # PASS convention over HTTP: double pass ends the conversation early.
 def pass_fake(agent, prompt, work_dir, options):
     pass_fake.n += 1
@@ -186,6 +238,97 @@ check("pass flags on passed turns",
       and turns[0].get("pass") is False, str(turns))
 check("pass early end in report",
       "both agents passed" in Path(state["output"]).read_text())
+
+# Continue a finished conversation with an interjection and extra rounds.
+cont_calls = []
+
+def continue_fake(agent, prompt, work_dir, options):
+    cont_calls.append(prompt)
+    time.sleep(0.05)
+    if "impartial moderator" in prompt:
+        return "## Ruling\nFresh verdict."
+    return f"more thoughts {len(cont_calls)}\nAgreement: 6/10"
+
+dr.run_agent = continue_fake
+status, body = post("/api/start", {"task": "Continue me", "starter": "codex",
+    "responder": "claude", "rounds": 1, "verdict": True})
+check("continue: base conversation starts", status == 200, str(body))
+state = wait_status(("done", "error"))
+check("continue: base done with verdict",
+      state["status"] == "done"
+      and len([m for m in state["transcript"] if m["kind"] == "turn"]) == 2
+      and any(m["kind"] == "stage" for m in state["transcript"]),
+      state.get("error") or "")
+
+check("continue rejects zero rounds", post("/api/continue", {"rounds": 0})[0] == 400)
+status, body = post("/api/continue", {"note": "dig into costs", "rounds": 1})
+check("continue accepted", status == 200, str(body))
+state = wait_status(("done", "error"))
+cturns = [m for m in state["transcript"] if m["kind"] == "turn"]
+cnotes = [m for m in state["transcript"] if m["kind"] == "note"]
+cstages = [m for m in state["transcript"] if m["kind"] == "stage"]
+check("continued to four turns", state["status"] == "done" and len(cturns) == 4,
+      f"{state['status']} {len(cturns)}: {state.get('error')}")
+check("interjection consumed before resumed turns",
+      len(cnotes) == 1 and cnotes[0]["text"] == "dig into costs", str(cnotes))
+check("stale verdict replaced by a fresh one at the end",
+      len(cstages) == 1 and state["transcript"][-1]["kind"] == "stage",
+      str([m["kind"] for m in state["transcript"]]))
+check("resumed turns see prior context",
+      any("more thoughts 2" in prompt for prompt in cont_calls[3:]))
+check("report extended on disk", "Turn 4" in Path(state["output"]).read_text())
+check("continue cap enforced", post("/api/continue", {"rounds": 99})[0] == 400)
+
+status, _ = post("/api/start", {"task": "sim", "mode": "simulate",
+                                "starter": "codex"})
+check("simulate for continue-guard starts", status == 200)
+wait_status(("done", "error"))
+check("continue only applies to conversations",
+      post("/api/continue", {"rounds": 1})[0] == 409)
+
+# Local history: list, view, validate, delete one, delete all.
+import urllib.error as _ue
+
+def get_status(path):
+    try:
+        return get(path)[0]
+    except _ue.HTTPError as e:
+        return e.code
+
+items = json.loads(get("/api/history")[1])["items"]
+check("history lists saved debates", len(items) >= 5, str(len(items)))
+check("history item shape",
+      all("file" in i and "mode" in i and "task" in i and "modified" in i
+          for i in items))
+conv = next(i for i in items if i["mode"] == "converse")
+data = json.loads(get("/api/history/item?file=" + conv["file"])[1])
+check("history view renders turns",
+      any(e["kind"] == "turn" for e in data["entries"])
+      and data["starter"] in ("codex", "claude", "grok"),
+      str(len(data.get("entries", []))))
+real_item = next(i for i in items if i["mode"] == "real")
+data_real = json.loads(get("/api/history/item?file=" + real_item["file"])[1])
+check("real history renders stages",
+      any(e["kind"] == "stage" for e in data_real["entries"]))
+check("traversal rejected",
+      get_status("/api/history/item?file=../etc/passwd") == 400)
+check("delete rejects bad names",
+      post("/api/history/delete", {"file": "../x.md"})[0] == 400)
+check("delete missing file 404",
+      post("/api/history/delete",
+           {"file": "debate-real-19990101-000000.md"})[0] == 404)
+
+target = conv["file"]
+check("delete one succeeds", post("/api/history/delete", {"file": target})[0] == 200)
+check("deleted from disk", not (tmp / target).exists())
+check("deleted from listing",
+      all(i["file"] != target
+          for i in json.loads(get("/api/history")[1])["items"]))
+
+status, body = post("/api/history/delete", {"all": True})
+check("delete all succeeds", status == 200 and body.get("deleted", 0) >= 1, str(body))
+check("history empty after delete-all",
+      json.loads(get("/api/history")[1])["items"] == [])
 
 httpd.shutdown()
 print()
