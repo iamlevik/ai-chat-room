@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Debate Room — Command Builder</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1a1d21; --muted: #5c6470;
+    --border: #d9dde3; --accent: #2f6fed; --accent-text: #ffffff;
+    --code-bg: #14161a; --code-text: #e8eaed; --dim: 0.45;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a; --card: #1e2126; --text: #e8eaed; --muted: #9aa3ad;
+      --border: #33383f; --accent: #5b8def; --accent-text: #10131a;
+      --code-bg: #0b0d10; --code-text: #d7dbe0;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 2rem 1rem 4rem; background: var(--bg); color: var(--text);
+    font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 1.5rem; margin: 0 0 0.25rem; }
+  .subtitle { color: var(--muted); margin: 0 0 1.5rem; }
+  fieldset {
+    border: 1px solid var(--border); border-radius: 10px; background: var(--card);
+    margin: 0 0 1rem; padding: 1rem 1.25rem;
+  }
+  legend { font-weight: 600; padding: 0 0.4rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 1.25rem; align-items: center; }
+  label.radio, label.check { display: inline-flex; align-items: center; gap: 0.4rem; cursor: pointer; }
+  .hint { color: var(--muted); font-size: 0.82rem; margin: 0.35rem 0 0; }
+  .agents { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; }
+  @media (max-width: 760px) { .agents { grid-template-columns: 1fr; } }
+  .agent-card { transition: opacity 0.15s ease; }
+  .agent-card.inactive { opacity: var(--dim); pointer-events: none; }
+  .role-tag { font-weight: 400; color: var(--muted); font-size: 0.85rem; }
+  .field { margin: 0.6rem 0; }
+  .field label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 0.2rem; }
+  select, input[type=text], input[type=number], textarea {
+    width: 100%; padding: 0.45rem 0.6rem; border: 1px solid var(--border);
+    border-radius: 7px; background: var(--bg); color: var(--text); font: inherit;
+  }
+  textarea { min-height: 4.5rem; resize: vertical; }
+  .custom-model { margin-top: 0.4rem; display: none; }
+  .custom-model.visible { display: block; }
+  .cmd-wrap { position: relative; }
+  pre#command {
+    background: var(--code-bg); color: var(--code-text); border-radius: 10px;
+    padding: 1rem 1.25rem; overflow-x: auto; font-size: 0.9rem; line-height: 1.6;
+    white-space: pre-wrap; word-break: break-word; margin: 0;
+  }
+  #copy {
+    position: absolute; top: 0.6rem; right: 0.6rem; border: 0; border-radius: 7px;
+    background: var(--accent); color: var(--accent-text); font: inherit;
+    font-size: 0.85rem; font-weight: 600; padding: 0.35rem 0.9rem; cursor: pointer;
+  }
+  #copy:active { transform: translateY(1px); }
+  .footnote { color: var(--muted); font-size: 0.85rem; margin-top: 1.25rem; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  @media (max-width: 600px) { .grid2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Codex + Claude + Grok Debate Room</h1>
+  <p class="subtitle">Pick the mode, agents, models, and effort — copy the command, paste it into your terminal.</p>
+
+  <fieldset>
+    <legend>Mode</legend>
+    <div class="row">
+      <label class="radio"><input type="radio" name="mode" value="real" checked> Real debate — 3 calls</label>
+      <label class="radio"><input type="radio" name="mode" value="converse"> Conversation — live turns</label>
+      <label class="radio"><input type="radio" name="mode" value="simulate"> Simulated — 1 call</label>
+    </div>
+    <div class="row" style="margin-top:0.75rem">
+      <span id="lead-label" style="font-size:0.9rem;color:var(--muted)">Primary (proposes &amp; finalizes):</span>
+      <label class="radio"><input type="radio" name="lead" value="codex" checked> Codex</label>
+      <label class="radio"><input type="radio" name="lead" value="claude"> Claude</label>
+      <label class="radio"><input type="radio" name="lead" value="grok"> Grok</label>
+    </div>
+    <div class="row" id="partner-row" style="margin-top:0.75rem">
+      <span id="partner-label" style="font-size:0.9rem;color:var(--muted)">Reviewer (critiques):</span>
+      <span id="partner-options"></span>
+    </div>
+    <div class="grid2" id="converse-options" style="margin-top:0.75rem;display:none">
+      <div class="field">
+        <label for="rounds">Rounds — each agent speaks once per round (max 12)</label>
+        <input type="number" id="rounds" min="1" max="12" value="2">
+      </div>
+      <div class="field">
+        <label for="max-words">Words per turn (60–400)</label>
+        <input type="number" id="max-words" min="60" max="400" value="180">
+      </div>
+      <label class="check" style="grid-column:1/-1">
+        <input type="checkbox" id="interactive">
+        Pause after each turn so I can leave a note (<code>--interactive</code>)
+      </label>
+    </div>
+  </fieldset>
+
+  <div class="agents">
+    <fieldset class="agent-card" id="card-codex">
+      <legend>Codex <span class="role-tag" id="role-codex"></span></legend>
+      <div class="field">
+        <label for="codex-model">Model</label>
+        <select id="codex-model">
+          <option value="">CLI default</option>
+          <option value="gpt-5.6-sol">gpt-5.6-sol — example from your local Codex config</option>
+          <option value="__custom__">Custom…</option>
+        </select>
+        <input type="text" id="codex-model-custom" class="custom-model" placeholder="model name">
+        <p class="hint">Legend: Codex model names follow your ChatGPT plan's lineup
+        (e.g. <code>gpt-5.6-sol</code>). Run <code>/model</code> inside interactive
+        <code>codex</code> to list what your plan offers.</p>
+      </div>
+      <div class="field">
+        <label for="codex-effort">Reasoning effort (lower = less quota)</label>
+        <select id="codex-effort">
+          <option value="">CLI default</option>
+          <option>minimal</option><option>low</option><option>medium</option><option>high</option>
+        </select>
+      </div>
+    </fieldset>
+
+    <fieldset class="agent-card" id="card-claude">
+      <legend>Claude <span class="role-tag" id="role-claude"></span></legend>
+      <div class="field">
+        <label for="claude-model">Model</label>
+        <select id="claude-model">
+          <option value="">CLI default</option>
+          <option>fable</option><option>opus</option><option>sonnet</option><option>haiku</option>
+          <option value="__custom__">Custom…</option>
+        </select>
+        <input type="text" id="claude-model-custom" class="custom-model" placeholder="e.g. claude-fable-5">
+      </div>
+      <div class="field">
+        <label for="claude-effort">Reasoning effort (lower = less quota)</label>
+        <select id="claude-effort">
+          <option value="">CLI default</option>
+          <option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option>
+        </select>
+      </div>
+    </fieldset>
+
+    <fieldset class="agent-card" id="card-grok">
+      <legend>Grok <span class="role-tag" id="role-grok"></span></legend>
+      <div class="field">
+        <label for="grok-model">Model</label>
+        <select id="grok-model">
+          <option value="">CLI default</option>
+          <option value="grok-build-0.1">grok-build-0.1 — per Grok Build docs</option>
+          <option value="grok-4.3">grok-4.3 — per Grok Build docs</option>
+          <option value="__custom__">Custom…</option>
+        </select>
+        <input type="text" id="grok-model-custom" class="custom-model" placeholder="model name">
+        <p class="hint">Requires the Grok Build CLI (<code>grok</code>) signed in with a
+        SuperGrok / X Premium+ subscription. No effort control is documented.</p>
+      </div>
+    </fieldset>
+  </div>
+
+  <fieldset>
+    <legend>Task</legend>
+    <div class="row">
+      <label class="radio"><input type="radio" name="tasktype" value="inline" checked> Type it here</label>
+      <label class="radio"><input type="radio" name="tasktype" value="file"> Read from a file</label>
+    </div>
+    <div class="field" id="task-inline-field">
+      <textarea id="task-text" placeholder="Should we replace the Selenium suite with Playwright?"></textarea>
+    </div>
+    <div class="field" id="task-file-field" style="display:none">
+      <input type="text" id="task-file" placeholder="task.md">
+    </div>
+    <div class="field">
+      <label for="output-file">Output file (optional — default is a timestamped name)</label>
+      <input type="text" id="output-file" placeholder="qa-strategy-debate.md">
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Your terminal</legend>
+    <div class="row">
+      <label class="radio"><input type="radio" name="shell" value="posix" checked> macOS / Linux</label>
+      <label class="radio"><input type="radio" name="shell" value="powershell"> Windows PowerShell</label>
+    </div>
+  </fieldset>
+
+  <div class="cmd-wrap">
+    <pre id="command"></pre>
+    <button id="copy" type="button">Copy</button>
+  </div>
+
+  <p class="footnote">
+    This page only builds the command — nothing runs until you paste it into a
+    terminal in the folder containing <code>debate_room.py</code>. Prefer watching the
+    conversation live as a chat room? Run <code>python3 debate_room.py serve</code> and it
+    opens in your browser. The terminal wizard (<code>python3 debate_room.py</code> with no
+    arguments) offers the same pickers. Note: Grok Build supports macOS/Linux only.
+  </p>
+</main>
+
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const radio = (name) => document.querySelector(`input[name=${name}]:checked`).value;
+  const AGENTS = ["codex", "claude", "grok"];
+
+  function quotePosix(value) {
+    return "'" + value.replace(/'/g, "'\\''") + "'";
+  }
+  function quotePowershell(value) {
+    return "'" + value.replace(/'/g, "''") + "'";
+  }
+
+  function renderPartnerOptions() {
+    const lead = radio("lead");
+    const holder = $("partner-options");
+    const current = holder.querySelector("input:checked");
+    const want = current ? current.value : (lead === "claude" ? "codex" : "claude");
+    holder.innerHTML = "";
+    for (const a of AGENTS) {
+      if (a === lead) continue;
+      const label = document.createElement("label");
+      label.className = "radio";
+      label.style.marginRight = "1rem";
+      const input = document.createElement("input");
+      input.type = "radio"; input.name = "partner"; input.value = a;
+      input.addEventListener("change", refresh);
+      label.appendChild(input);
+      label.appendChild(document.createTextNode(" " + a[0].toUpperCase() + a.slice(1)));
+      holder.appendChild(label);
+    }
+    const pick = holder.querySelector(`input[value=${want}]`) ||
+      holder.querySelector("input");
+    pick.checked = true;
+  }
+
+  function modelValue(agent) {
+    const select = $(agent + "-model");
+    if (select.value === "__custom__") return $(agent + "-model-custom").value.trim();
+    return select.value;
+  }
+
+  function participants() {
+    const mode = radio("mode");
+    const lead = radio("lead");
+    if (mode === "simulate") return [lead];
+    return [lead, radio("partner")];
+  }
+
+  function build() {
+    const mode = radio("mode");
+    const lead = radio("lead");
+    const shell = radio("shell");
+    const quote = shell === "posix" ? quotePosix : quotePowershell;
+    const args = [mode];
+
+    if (mode === "real") {
+      args.push("--primary", lead, "--reviewer", radio("partner"));
+    } else if (mode === "converse") {
+      args.push("--starter", lead, "--responder", radio("partner"));
+      const rounds = parseInt($("rounds").value, 10);
+      if (rounds && rounds !== 2) args.push("--rounds", String(rounds));
+      const words = parseInt($("max-words").value, 10);
+      if (words && words !== 180) args.push("--max-words", String(words));
+      if ($("interactive").checked) args.push("--interactive");
+    } else {
+      args.push("--agent", lead);
+    }
+
+    for (const agent of participants()) {
+      const model = modelValue(agent);
+      if (model) args.push("--" + agent + "-model", quote(model));
+      const effortSel = $(agent + "-effort");
+      if (effortSel && effortSel.value) args.push("--" + agent + "-effort", effortSel.value);
+    }
+
+    const output = $("output-file").value.trim();
+    if (output) args.push("--output", quote(output));
+
+    if (radio("tasktype") === "file") {
+      const path = $("task-file").value.trim();
+      args.push("--task-file", path ? quote(path) : "task.md");
+    } else {
+      const task = $("task-text").value.trim();
+      args.push(quote(task || "Your question here"));
+    }
+
+    const python = shell === "posix" ? "python3 debate_room.py" : "py .\\debate_room.py";
+    return python + " " + args.join(" ");
+  }
+
+  function refresh() {
+    const mode = radio("mode");
+    const lead = radio("lead");
+
+    $("lead-label").textContent =
+      mode === "real" ? "Primary (proposes & finalizes):" :
+      mode === "converse" ? "Speaks first:" : "Agent running the simulation:";
+    $("partner-label").textContent =
+      mode === "real" ? "Reviewer (critiques):" : "Responds:";
+    $("partner-row").style.display = mode === "simulate" ? "none" : "";
+    $("converse-options").style.display = mode === "converse" ? "" : "none";
+
+    renderPartnerOptions();
+    const active = participants();
+    for (const agent of AGENTS) {
+      $("card-" + agent).classList.toggle("inactive", !active.includes(agent));
+      let role = "";
+      if (active.includes(agent)) {
+        if (mode === "simulate") role = "— simulation agent";
+        else if (agent === lead) role = mode === "real" ? "— primary" : "— opens";
+        else role = mode === "real" ? "— reviewer" : "— responds";
+      }
+      $("role-" + agent).textContent = role;
+      const custom = $(agent + "-model-custom");
+      custom.classList.toggle("visible", $(agent + "-model").value === "__custom__");
+    }
+
+    const taskIsFile = radio("tasktype") === "file";
+    $("task-inline-field").style.display = taskIsFile ? "none" : "";
+    $("task-file-field").style.display = taskIsFile ? "" : "none";
+
+    $("command").textContent = build();
+  }
+
+  document.querySelectorAll("input, select, textarea").forEach((el) => {
+    el.addEventListener("input", refresh);
+    el.addEventListener("change", refresh);
+  });
+
+  $("copy").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("command").textContent);
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents($("command"));
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.execCommand("copy");
+      selection.removeAllRanges();
+    }
+    const button = $("copy");
+    button.textContent = "Copied!";
+    setTimeout(() => { button.textContent = "Copy"; }, 1200);
+  });
+
+  refresh();
+})();
+</script>
+</body>
+</html>
