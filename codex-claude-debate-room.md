@@ -302,8 +302,45 @@ python debate_room.py converse --starter claude --responder grok "topic"
 python debate_room.py serve                                        # chat room at http://127.0.0.1:8765
 ```
 
+### Spice options
+
+Every mode has optional extras (all available in the CLI, wizard, command
+builder, and chat room):
+
+```text
+Conversation
+  --format oxford|socratic|steelman   structured debate formats
+  --starter-persona / --responder-persona  preset picker in the UIs, or any text
+  --verdict [--verdict-agent X]       a judge rules on the transcript (+1 call)
+  --judge-persona TEXT                persona for the verdict judge
+
+Real debate
+  --second-reviewer X   tribunal: a second independent critique (+1 call);
+                        any agent except the primary — the reviewer's vendor
+                        is allowed, every call is an independent session
+  --judge-persona TEXT  persona for the tribunal judge
+  --rebuttal            primary rebuts, reviewer updates, then final (+2 calls)
+  (tribunal and rebuttal are mutually exclusive and not resumable)
+
+Simulated
+  --cast classic|product|redteam      or --cast-roles "Founder,Investor,Customer"
+  --second-opinion                    same simulation on the other vendor (+1 call)
+```
+
+Persona presets offered by the pickers: ruthless pragmatist, cautious
+auditor, visionary architect, scrappy startup CTO, devil's advocate — or type
+your own. Two calls to the same vendor never share memory (sessions are
+disabled and each call runs in a fresh empty directory), but they do share
+the model's blind spots; cross-vendor pairings remain the strongest check.
+
 In `--interactive` mode, press Enter after a turn to stay quiet, type a note
-both agents will see, or `q` to end the conversation early. In the browser
+both agents will see, or `q` to end the conversation early.
+
+The chat room also has a **History** panel: every saved `debate-*.md` in the
+folder is listed with its mode, topic, and date, and can be reopened
+read-only or deleted (individually or all at once — deletion is permanent
+and protects the currently running conversation). History lives entirely in
+local files; nothing is stored anywhere else. In the browser
 chat room you can send notes anytime and end the conversation with a button;
 every conversation is still checkpointed to a Markdown file and can be
 continued later with `converse --resume-from <file>` (use a larger `--rounds`
