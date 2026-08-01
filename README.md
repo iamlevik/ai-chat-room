@@ -1,13 +1,35 @@
 # AI Chat Room — Codex + Claude (+ Grok) Debate Room
 
-Watch AI models genuinely debate each other, live in your browser — driven by
-their official CLIs and your existing subscriptions. No API keys, no cloud
-service, no dependencies beyond Python's standard library.
+A **subscription-only, zero-dependency, local** debate room for AI models.
+Codex, Claude, and Grok argue live in your browser — driven by their official
+CLIs and the subscriptions you already pay for. No API keys, no cloud
+service, nothing beyond Python's standard library.
 
 ```bash
 python3 debate_room.py serve     # chat room at http://127.0.0.1:8765
 python3 debate_room.py           # interactive terminal wizard
 ```
+
+## Why this instead of an LLM council?
+
+Multi-model debate is an established idea — Karpathy's LLM Council spawned an
+ecosystem, and Perplexity shipped Model Council to the mainstream in 2026.
+Those tools run on **API keys and usage billing**. This one occupies a
+different point in the design space:
+
+- **Runs on your subscriptions, not your wallet.** Agents authenticate
+  through their own CLIs' OAuth. The tool *refuses to start* if API-key or
+  alternative-provider environment variables are present.
+- **Billing guardrails as a design constraint.** Hard call caps, word caps
+  per turn, per-agent model/effort knobs, preflight model checks, and
+  checkpoint/resume — hitting a plan limit never wastes the calls you
+  already spent.
+- **Local-first to a fault.** One Python file, a stdlib HTTP server bound to
+  `127.0.0.1`, and markdown files as the only database. Your chat history is
+  a folder you can `ls`, and deleting it is deleting files.
+- **Debates about decisions, not code review.** The output of a real debate
+  is a decision document — proposal, adversarial critique with an agreement
+  score, and a final verdict that must accept or reject each criticism.
 
 ## What it does
 
@@ -28,19 +50,6 @@ python3 debate_room.py           # interactive terminal wizard
 
 Every debate is saved as a plain Markdown report, checkpointed after every
 call, and resumable — a plan limit never wastes the calls you already spent.
-
-## Design principles
-
-- **Subscription-only**: agents authenticate through their own CLIs (ChatGPT
-  sign-in for Codex, claude.ai OAuth for Claude Code, SuperGrok/X Premium+
-  for Grok Build). The tool refuses to run when API-key or alternative
-  provider environment variables are present.
-- **Low consumption**: no tools, no repository access, no MCP, no session
-  persistence for the agents; word caps per stage/turn; hard cap of 24 calls
-  per conversation; model/effort knobs per agent; preflight model checks so
-  a typo never wastes an expensive stage.
-- **Local-first**: everything is files in the folder you run it from.
-  History and its deletion are entirely yours.
 
 ## Getting started
 
