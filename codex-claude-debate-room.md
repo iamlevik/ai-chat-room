@@ -336,10 +336,17 @@ the model's blind spots; cross-vendor pairings remain the strongest check.
 In `--interactive` mode, press Enter after a turn to stay quiet, type a note
 both agents will see, or `q` to end the conversation early.
 
-The chat room also has a **History** panel: every saved `debate-*.md` in the
-folder is listed with its mode, topic, and date, and can be reopened
-read-only or deleted (individually or all at once — deletion is permanent
-and protects the currently running conversation). History lives entirely in
+The chat room keeps **History** in a left sidebar: every saved `debate-*.md`
+in the folder is listed with its mode, topic, and date. Click one to reopen
+it, hover to delete it, or clear them all (deletion is permanent and
+protects the currently running conversation). **New chat** and **History**
+are always available in the header.
+
+Any saved conversation can be **continued** — open it from the sidebar, add
+an optional interjection, choose how many more rounds, and it resumes in
+the same file with its original settings (models, effort, personas, format,
+verdict preference are recorded in each report). Conversations saved before
+this feature continue with default settings. History lives entirely in
 local files; nothing is stored anywhere else. In the browser
 chat room you can send notes anytime and end the conversation with a button;
 every conversation is still checkpointed to a Markdown file and can be

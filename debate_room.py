@@ -101,7 +101,9 @@ EXTENDED_STAGE_TITLES = (
     STAGE_SIMULATED, STAGE_SECOND_OPINION,
 )
 
-HISTORY_FILE_RE = re.compile(r"^debate-(real|converse|simulate)-\d{8}-\d{6}\.md$")
+HISTORY_FILE_RE = re.compile(
+    r"^debate-(real|converse|simulate)-\d{8}-\d{6}(-\d+)?\.md$"
+)
 
 CONVERSE_DEFAULT_ROUNDS = 2
 # Hard cap on automated conversation length: at most 24 model calls per run.
@@ -933,6 +935,35 @@ def load_resume_state(
     return task, primary, reviewer, stages
 
 
+def conversation_settings_line(config: dict) -> str:
+    """Machine-readable settings appended to a conversation report's
+    Execution section, so any saved chat can later be continued faithfully."""
+    payload = {
+        "starter": config.get("starter"),
+        "responder": config.get("responder"),
+        "max_words": config.get("max_words", CONVERSE_DEFAULT_MAX_WORDS),
+        "format": config.get("format", "free"),
+        "personas": config.get("personas") or {},
+        "verdict_agent": config.get("verdict_agent"),
+        "judge_persona": config.get("judge_persona"),
+        "options": config.get("options"),
+    }
+    return "\n\nSettings: " + json.dumps(payload, sort_keys=True)
+
+
+def load_conversation_settings(path: Path) -> dict:
+    """Recover the settings line from a saved report; {} for older files."""
+    sections = parse_report_sections(path)
+    match = re.search(r"Settings: (\{.*\})", sections.get("Execution", ""))
+    if not match:
+        return {}
+    try:
+        settings = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return {}
+    return settings if isinstance(settings, dict) else {}
+
+
 def load_conversation_state(
     path: Path,
 ) -> tuple[str, str | None, str | None, list[tuple[str, str | None, str]]]:
@@ -962,8 +993,14 @@ def load_conversation_state(
 
 
 def default_output_path(mode: str) -> Path:
+    # Same-second starts must not overwrite each other's history.
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return Path.cwd() / f"debate-{mode}-{timestamp}.md"
+    path = Path.cwd() / f"debate-{mode}-{timestamp}.md"
+    counter = 2
+    while path.exists():
+        path = Path.cwd() / f"debate-{mode}-{timestamp}-{counter}.md"
+        counter += 1
+    return path
 
 
 def save_report(
@@ -1489,7 +1526,7 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
   <span class="pill" id="status">idle</span>
   <div id="scores"></div>
   <button id="history-btn" class="ghost">History</button>
-  <button id="again" class="ghost" style="display:none">New conversation</button>
+  <button id="again" class="ghost">New chat</button>
   <button id="stop" class="danger" style="display:none">End</button>
 </header>
 
@@ -1666,6 +1703,7 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
   const sides = { starter: "codex", responder: "claude" };
   let showSetup = true;
   let historyView = null;
+  let lastStatus = "idle";
 
   // Stick to the newest message only while the user is already near the
   // bottom; scrolling up to read pauses the auto-follow.
@@ -1965,11 +2003,9 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
     if (historyView) return;
 
     const running = state.status === "running";
-    const finished = ["done", "stopped", "error"].includes(state.status) &&
-      state.transcript.length;
-    if (running) showSetup = false;
+    lastStatus = state.status;
     $("setup").style.display = showSetup ? "" : "none";
-    $("again").style.display = finished && !showSetup ? "" : "none";
+    $("chat").style.display = showSetup ? "none" : "";
     $("stop").style.display = running ? "" : "none";
     const canNote = running && state.mode === "converse";
     $("note").disabled = !canNote;
@@ -2051,11 +2087,16 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
   setInterval(poll, 1200);
   poll();
 
-  $("again").addEventListener("click", () => {
+  $("again").addEventListener("click", async () => {
+    if (lastStatus === "running") {
+      if (!confirm("End the current conversation and start a new one?")) return;
+      await fetch("/api/stop", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: "{}" });
+    }
     showSetup = true;
     historyView = null;
     $("setup").style.display = "";
-    $("again").style.display = "none";
+    $("chat").style.display = "none";
     lastKey = "";
     $("main").scrollTop = 0;
     stickToBottom = false;
@@ -2064,19 +2105,28 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
 
   $("continue-btn").addEventListener("click", async () => {
     const rounds = parseInt($("continue-rounds").value, 10) || 1;
-    const res = await fetch("/api/continue", { method: "POST",
+    const body = { note: $("continue-note").value.trim(), rounds };
+    let url = "/api/continue";
+    if (historyView && historyView.mode === "converse") {
+      url = "/api/history/continue";
+      body.file = historyView.file;
+    }
+    const res = await fetch(url, { method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ note: $("continue-note").value.trim(), rounds }) });
+      body: JSON.stringify(body) });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       $("saved").textContent = err.error || ("HTTP " + res.status);
       return;
     }
     $("continue-note").value = "";
+    historyView = null;
     showSetup = false;
     stickToBottom = true;
     lastKey = "";
+    $("chat").style.display = "";
     poll();
+    loadHistoryList();
   });
 
   document.addEventListener("keydown", (e) => {
@@ -2144,10 +2194,12 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
 
   function renderHistoryView() {
     $("setup").style.display = "none";
-    $("again").style.display = "none";
-    $("continue-bar").style.display = "none";
-    $("note-bar").style.display = "";
+    const continuable = historyView.mode === "converse" &&
+      historyView.entries.some((e) => e.kind === "turn");
+    $("continue-bar").style.display = continuable ? "" : "none";
+    $("note-bar").style.display = continuable ? "none" : "";
     const chat = $("chat");
+    chat.style.display = "";
     chat.innerHTML = "";
     const bar = document.createElement("div");
     bar.className = "note-chip";
@@ -2242,6 +2294,7 @@ CHAT_PAGE_HTML = r"""<!DOCTYPE html>
     showSetup = false;
     stickToBottom = true;
     lastKey = "";
+    $("chat").style.display = "";
     poll();
   });
 
@@ -2598,6 +2651,7 @@ def _conversation_worker(room: ChatRoom, config: dict) -> None:
                     f"Mode: chat room; starter: {starter}; responder: {responder}; "
                     f"status: {status}. Both agents run without tools in an "
                     "isolated temporary directory."
+                    + conversation_settings_line(config)
                 ),
             )
 
@@ -2782,10 +2836,119 @@ class ChatRoomHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True})
         elif self.path == "/api/continue":
             self._handle_continue(payload)
+        elif self.path == "/api/history/continue":
+            self._handle_history_continue(payload)
         elif self.path == "/api/history/delete":
             self._handle_history_delete(payload)
         else:
             self._send_json({"error": "not found"}, 404)
+
+    def _handle_history_continue(self, payload: dict) -> None:
+        name = str(payload.get("file", ""))
+        note = str(payload.get("note", "") or "").strip()
+        try:
+            extra_rounds = int(payload.get("rounds", 1))
+        except (TypeError, ValueError):
+            extra_rounds = 0
+        if extra_rounds < 1:
+            self._send_json({"error": "rounds must be at least 1"}, 400)
+            return
+        if not HISTORY_FILE_RE.match(name):
+            self._send_json({"error": "unknown history file"}, 400)
+            return
+        if name.split("-")[1] != "converse":
+            self._send_json(
+                {"error": "only conversations can be continued"}, 400
+            )
+            return
+        path = Path.cwd() / name
+        if not path.is_file():
+            self._send_json({"error": "history file not found"}, 404)
+            return
+
+        try:
+            task, starter, responder, transcript = load_conversation_state(path)
+        except DebateError as exc:
+            self._send_json({"error": str(exc)}, 400)
+            return
+        if not starter:
+            self._send_json({"error": "no turns to continue from"}, 400)
+            return
+        responder = responder or default_partner(starter)
+        turns_done = sum(1 for kind, _, _ in transcript if kind == "turn")
+        new_total = ((turns_done + extra_rounds * 2 + 1) // 2) * 2
+        if new_total > MAX_CONVERSE_ROUNDS * 2:
+            self._send_json(
+                {"error": "cap is "
+                 f"{MAX_CONVERSE_ROUNDS * 2} turns per conversation"},
+                400,
+            )
+            return
+
+        settings = load_conversation_settings(path)
+        options = {agent: {"model": None, "effort": None} for agent in AGENT_NAMES}
+        for agent, opts in (settings.get("options") or {}).items():
+            if agent in options and isinstance(opts, dict):
+                options[agent] = {
+                    "model": opts.get("model") or None,
+                    "effort": opts.get("effort") or None,
+                }
+        config = {
+            "task": task, "mode": "converse",
+            "starter": starter, "responder": responder,
+            "rounds": new_total // 2,
+            "max_words": int(settings.get("max_words")
+                             or CONVERSE_DEFAULT_MAX_WORDS),
+            "format": settings.get("format") or "free",
+            "personas": settings.get("personas") or {},
+            "verdict_agent": settings.get("verdict_agent") or None,
+            "judge_persona": settings.get("judge_persona") or None,
+            "options": options,
+            "output": str(path.resolve()),
+            "resume_transcript": list(transcript),
+        }
+
+        with self.room.lock:
+            if self.room.status == "running":
+                self._send_json({"error": "a conversation is already running"}, 409)
+                return
+            self.room._reset_locked()
+            self.room.status = "running"
+            self.room.mode = "converse"
+            self.room.task = task
+            self.room.starter = starter
+            self.room.responder = responder
+            self.room.total_turns = new_total + (
+                1 if config["verdict_agent"] else 0
+            )
+            self.room.output = config["output"]
+            turn_no = 0
+            for kind, who, text in transcript:
+                if kind == "turn":
+                    turn_no += 1
+                    self.room.transcript.append(
+                        {"kind": "turn", "speaker": who, "text": text,
+                         "turn": turn_no, "pass": bool(PASS_RE.match(text))}
+                    )
+                    match = AGREEMENT_RE.search(text)
+                    if match:
+                        self.room.agreement[str(who)] = min(
+                            10, int(match.group(1))
+                        )
+                else:
+                    self.room.transcript.append(
+                        {"kind": "note", "speaker": "you", "text": text}
+                    )
+            if note:
+                self.room.pending_notes.append(note)
+            self.room.last_config = config
+
+        thread = threading.Thread(
+            target=chat_worker, args=(self.room, config), daemon=True
+        )
+        self.room.thread = thread
+        thread.start()
+        self._send_json({"ok": True})
 
     def _handle_continue(self, payload: dict) -> None:
         note = str(payload.get("note", "") or "").strip()
@@ -3526,6 +3689,14 @@ def main() -> int:
                             f"Mode: converse; starter: {starter}; rounds: {args.rounds}; "
                             f"status: {status}. Both agents run without tools in an "
                             "isolated temporary directory." + agreement_summary()
+                            + conversation_settings_line({
+                                "starter": starter, "responder": responder,
+                                "max_words": args.max_words,
+                                "format": args.format, "personas": personas,
+                                "verdict_agent": verdict_agent,
+                                "judge_persona": args.judge_persona,
+                                "options": options,
+                            })
                         ),
                     )
 
